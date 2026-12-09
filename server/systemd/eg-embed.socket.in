@@ -1,0 +1,10 @@
+[Unit]
+Description=EmbeddingGemma 2 embedding server socket (shared by pi sessions)
+
+[Socket]
+@LISTEN_LINES@
+FreeBind=true
+Backlog=64
+
+[Install]
+WantedBy=sockets.target

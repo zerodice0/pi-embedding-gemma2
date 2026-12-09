@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>EG_DTYPE</key>
+		<string>bfloat16</string>
+		<key>EG_IDLE_MIN</key>
+		<string>15</string>
+		<key>EG_MODEL</key>
+		<string>@MODEL@</string>
+		<key>EG_LAUNCHD_SOCKET</key>
+		<string>Listeners</string>
+		<key>EG_THREADS</key>
+		<string>4</string>
+		<key>PYTHONUNBUFFERED</key>
+		<string>1</string>
+	</dict>
+	<key>Label</key>
+	<string>dev.pi-embedding-gemma2.eg-embed</string>
+	<key>Nice</key>
+	<integer>10</integer>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@INSTALL_DIR@/.venv/bin/python</string>
+		<string>@INSTALL_DIR@/eg_embed_server.py</string>
+	</array>
+	<key>Sockets</key>
+	<dict>
+		<key>Listeners</key>
+		<array>
+@LISTENERS@
+		</array>
+	</dict>
+	<key>StandardErrorPath</key>
+	<string>@LOG_FILE@</string>
+	<key>StandardOutPath</key>
+	<string>@LOG_FILE@</string>
+</dict>
+</plist>

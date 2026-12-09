@@ -1,0 +1,12 @@
+[Unit]
+Description=EmbeddingGemma 2 embedding server
+Requires=eg-embed.socket
+
+[Service]
+ExecStart=@INSTALL_DIR@/.venv/bin/python @INSTALL_DIR@/eg_embed_server.py
+Environment=EG_MODEL=@MODEL@ EG_THREADS=4 EG_IDLE_MIN=15 EG_DTYPE=bfloat16 PYTHONUNBUFFERED=1
+Nice=10
+CPUQuota=400%
+MemoryMax=3G
+MemorySwapMax=512M
+Restart=no
