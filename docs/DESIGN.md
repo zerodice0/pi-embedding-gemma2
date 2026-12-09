@@ -1,0 +1,37 @@
+# Semantic search and the embedding server
+
+## Responsibilities
+
+The provider talks to a small HTTP server in `server/`. The server maps queries and documents to vectors, and extensions can rank their own results by cosine similarity using `cosine` or `topK`. The provider does not own the search corpus or combine keyword and semantic scores. Consumers can fall back to keyword search and report why semantic search was unavailable.
+
+- `index.ts` attaches the provider to pi with the `embedding:connect` handler, session lifecycle and `/embedding` command.
+- `api.ts` builds the versioned API. `createEmbeddingApi({ agentDir })` can be used without pi. Only the extension entry point imports the pi runtime to obtain its agent directory.
+- `config.ts` reads and updates the existing settings format, with the shared `lockfile.ts` implementation.
+- `client.ts` handles HTTP, server metadata, deadlines, backoff and vector math. The last outcome, metadata and retry timestamps are per client instance and keyed by server URL. They are not shared with any older bundled client.
+- `screens.ts` implements the setup screen and first-use question. The extension uses the same client for its screens and its API.
+
+## Event contract and first use
+
+[`link/embedding-link.ts`](../link/embedding-link.ts) is the canonical version 1 contract. pi's event bus dispatches synchronously, even though pi wraps each handler in an async function. The provider's handler is not async; it calls `reply` for `want === 1` before control returns to `emit`. Consumers take the first compatible reply and reconnect for each search so they always use the active extension instance.
+
+`session_start` stores the UI context, if present, and `session_shutdown` drops it. The first `embedQueries` call checks for a usable UI, mode on, valid settings, no saved address and no unexpired snooze. It opens the question without awaiting the answer, and returns `undefined` for that query. A process-lifetime flag prevents a second question, even if the extension reloads. Skipping or dismissing leaves settings untouched; snoozing stores the current time plus 24 hours. Team member processes never prompt but still provide the same API.
+
+## Settings and transition compatibility
+
+`embedding.json` in the agent directory has the same defaults (`mode: "on"`, empty `url`, `timeoutMs: 2000`) and optional `snoozeUntil` as the previous client. Invalid data disables embeddings and produces a status reason instead of throwing. Before writing, the provider takes `embedding.json.lock`, merges unknown keys, writes a uniquely named temporary file, and renames it over the settings file. Old clients use the same lock format, `<pid>\n<token>\n`, so they can coexist while extensions migrate.
+
+## Protocol and time budgets
+
+`GET /health` reports `{name, version, model, dtype, device, dim, dims, query_prompt, doc_format, ready, error, cache_entries, uptime_sec, pid}`. The client accepts `name === "eg-embed"`, `dim === 768`, and nonempty `doc_format` and `query_prompt`. It caches valid metadata for 10 minutes. A connection test additionally embeds a short query to verify the server works.
+
+`POST /embed` accepts a query list or a document list of `{title, text}` pairs, up to 64 per request, and an optional `dim`. It returns `{model, dim, encoding, vectors, cached, ms}` or a loading response with HTTP 503 and `retry_after_sec`. Vector encoding is L2-normalized little-endian float32 in base64. The provider divides larger lists into batches.
+
+The query deadline (`opts.deadlineMs`, default `timeoutMs`) covers both a metadata refresh and all embedding requests. A consumer that also needs document embeddings within the same search can pass the remaining time as `deadlineMs`. Background document work can set a per-request `timeoutMs` without setting a total deadline. Running out of a consumer's total budget does not penalize the server. If a document request exceeds its own timeout, only documents pause for 30 seconds. Connection failures, unusable replies and query timeouts pause all embedding for five minutes. A 503 from `/embed` uses `retry_after_sec`; `/health` reporting a model that is still loading uses a five-second retry.
+
+`status()` reads current settings and reports `off`, `unset`, `unchecked`, `ok`, `loading`, `unreachable`, or `invalid` using the last outcome. It makes no HTTP requests. `probe()` respects the server's retry window. Embedding failures return `undefined` so consumers can return useful search results without waiting indefinitely or receiving a rejected promise.
+
+## Vector caches
+
+The provider does not cache consumers' vectors. Each consumer decides how to store a vector, detect content changes, and rebuild its own cache. Results preserve `model`, `dim`, `docFormat` and `queryPrompt`; changing a returned `info` object cannot change cached server metadata.
+
+For example, pi-autolearn sends one document per lesson, using its title and `${topic}\n${body}` as the text. Its vector cache is outside the vault, in `<agent dir>/cache/autolearn-embeddings/`, keyed by a hash of the vault path. Entries use model, document format, title, topic and body. The consumer rebuilds when the model, dimension or format changes, and it can fill missing vectors in the background while returning keyword results. The consumer, not the provider, owns single-writer locking and read-only access for team members. This keeps embedding transport separate from search and cache policy.
