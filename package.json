@@ -1,0 +1,25 @@
+{
+  "name": "pi-embedding-gemma2",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Optional semantic embeddings for pi extensions over the pi event bus",
+  "license": "MIT",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.6.0",
+    "@types/node": "22.20.5",
+    "typebox": "1.3.27",
+    "typescript": "6.0.3"
+  }
+}
