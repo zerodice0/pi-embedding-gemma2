@@ -11,6 +11,10 @@ import type { EmbeddingUI } from "../screens.ts";
 import { fakeServer } from "./fake-embed-server.ts";
 
 const saved = { dir: process.env.PI_CODING_AGENT_DIR, child: process.env.PI_SUBAGENT_CHILD };
+// Start each test with a fresh process latch, but retain it across extension loads within a test.
+const prompted = Symbol.for("pi-embedding-gemma2.prompted");
+const lifetime = process as typeof process & { [prompted]?: true };
+let savedPrompted: true | undefined;
 let dir: string;
 let config: string;
 beforeEach(() => {
@@ -18,12 +22,16 @@ beforeEach(() => {
 	config = join(dir, "embedding.json");
 	process.env.PI_CODING_AGENT_DIR = dir;
 	delete process.env.PI_SUBAGENT_CHILD;
+	savedPrompted = lifetime[prompted];
+	delete lifetime[prompted];
 });
 afterEach(() => {
 	if (saved.dir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = saved.dir;
 	if (saved.child === undefined) delete process.env.PI_SUBAGENT_CHILD;
 	else process.env.PI_SUBAGENT_CHILD = saved.child;
+	if (savedPrompted === undefined) delete lifetime[prompted];
+	else lifetime[prompted] = savedPrompted;
 	rmSync(dir, { recursive: true, force: true });
 });
 

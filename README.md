@@ -25,14 +25,14 @@ The installer uses `uv` to create a virtual environment and download `google/emb
 
 ### Migrate the old macOS LaunchAgent
 
-An existing `dev.pi-autolearn.eg-embed` LaunchAgent can keep serving the same protocol. To switch to `dev.pi-embedding-gemma2.eg-embed`, first run:
+An existing `dev.pi-autolearn.eg-embed` LaunchAgent can keep serving the same protocol. To switch an existing installation to `dev.pi-embedding-gemma2.eg-embed`:
 
-```sh
-launchctl bootout gui/$UID/dev.pi-autolearn.eg-embed  # if loaded
-rm -f "$HOME/Library/LaunchAgents/dev.pi-autolearn.eg-embed.plist"
-```
+1. Unload the old agent if it is loaded: `launchctl bootout gui/$UID/dev.pi-autolearn.eg-embed`.
+2. Confirm the old server process has exited. Bootstrapping too soon can leave the socket refusing connections.
+3. Delete the old plist: `rm -f "$HOME/Library/LaunchAgents/dev.pi-autolearn.eg-embed.plist"`.
+4. Rerun `server/install.sh --skip-venv` with the existing installation's `--listen` value and any custom `--port` or `--dir`, then follow the printed `launchctl bootstrap` instructions. If the old socket listened on multiple addresses, pass the full comma-separated list again (for example, `--listen 127.0.0.1,192.0.2.7`). Omitting `--listen` resets the socket to loopback only.
 
-Confirm the old process has exited **before** running the new installer and following its `launchctl bootstrap` instructions. Two agents cannot bind the same port, and bootstrapping too soon can leave the socket refusing connections. The installer stops if it detects the old label or plist; it does not remove either. The Linux units, server installation directory, cache and `embedding.json` are unchanged. When rerunning the installer, pass the listen addresses and port you want to keep.
+`--skip-venv` rewrites only the service files. It does not reinstall the virtual environment or torch, download the model, or copy `eg_embed_server.py`. The installer stops if it detects the old label or plist; it does not remove either. The Linux units, server installation directory, cache and `embedding.json` are unchanged.
 
 ## HTTP protocol
 
