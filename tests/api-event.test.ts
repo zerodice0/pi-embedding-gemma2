@@ -73,7 +73,7 @@ function recordUI() {
 test("connect: a pi-style async wrapper still delivers the API synchronously", () => {
 	const pi = fakePi();
 	const api = connectEmbedding(pi);
-	expect(api).toMatchObject({ version: 1, provider: "0.1.0", dim: 768, maxBatch: 64 });
+	expect(api).toMatchObject({ version: 1, provider: JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")).version, dim: 768, maxBatch: 64 });
 	let called = false;
 	pi.events.emit(EMBEDDING_CONNECT, { want: 2, reply: () => { called = true; } });
 	expect(called).toBe(false);

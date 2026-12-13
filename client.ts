@@ -14,7 +14,7 @@ export const DOC_RETRY_MS = 30 * 1000;
 const DEFAULT_RETRY_SEC = 5;
 const INFO_TTL_MS = 10 * 60 * 1000;
 const SERVER_NAME = "eg-embed";
-/** How much shorter than its per-request timeout a request must be to count as cut short by the caller's deadline. */
+/** How much shorter than the per-request timeout a caller's deadline must be to count as cutting requests short. */
 const CUT_SLACK_MS = 100;
 /** A connection test may need a cold server; it waits at least this long. */
 export const TEST_MIN_TIMEOUT_MS = 5000;
@@ -58,6 +58,8 @@ class Fail extends Error {
 	retrySec?: number;
 	/** The server did not answer in time (as opposed to a refused or failed connection). */
 	timeout: boolean;
+	/** The call's deadline ran out before a request could be sent; no request timed out. */
+	exhausted = false;
 	constructor(state: Failure, message: string, retrySec?: number, timeout = false) {
 		super(message);
 		this.state = state;
@@ -71,12 +73,6 @@ class Budget {
 	private readonly end: number;
 	/** The last timeout handed out was set by the deadline (it was no longer than the per-request timeout), not by the per-request timeout. */
 	clamped = false;
-	/**
-	 * The last timeout handed out was clearly shorter than the per-request timeout because of the deadline. A caller
-	 * that passes the settings' timeoutMs as its deadline still gives its first request the full time, so a timeout
-	 * there is the server's.
-	 */
-	cut = false;
 	constructor(totalMs: number | undefined) {
 		this.end = totalMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + totalMs;
 	}
@@ -84,8 +80,11 @@ class Budget {
 	next(perRequest: number): number {
 		const left = this.end - Date.now();
 		this.clamped = left <= perRequest;
-		this.cut = left < perRequest - CUT_SLACK_MS;
-		if (left < 1) throw new Fail("unreachable", "제한 시간 안에 끝내지 못함", undefined, true);
+		if (left < 1) {
+			const f = new Fail("unreachable", "제한 시간 안에 끝내지 못함", undefined, true);
+			f.exhausted = true;
+			throw f;
+		}
 		return Math.min(perRequest, left);
 	}
 }
@@ -317,6 +316,15 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 		return deadlineMs > 0 ? deadlineMs : 0;
 	}
 
+	/**
+	 * Whether a query-like call failed only because of the caller's deadline: the deadline was clearly shorter than a
+	 * request's own timeout, or it ran out between requests without any request timing out. A caller that passes the
+	 * settings' timeoutMs as its deadline gives its requests their full time, so a hung server is still left alone.
+	 */
+	function cutByCaller(f: Fail, deadline: number | undefined, perRequest: number): boolean {
+		return f.timeout && deadline !== undefined && (f.exhausted || deadline < perRequest - CUT_SLACK_MS);
+	}
+
 	async function embedWith(
 		kind: "query" | "document",
 		build: (info: EmbeddingInfo) => { requests: { body: Raw; count: number }[] },
@@ -351,7 +359,7 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 			const f = e instanceof Fail ? e : new Fail("unreachable", String((e as any)?.message ?? e));
 			// A request cut short by a deadline the caller passed says nothing about the server. Without one, a query's
 			// deadline is the settings' timeoutMs, and running out of it counts as a query timeout.
-			if (f.timeout && deadline !== undefined && (kind === "document" ? budget.clamped : budget.cut)) return undefined;
+			if (kind === "document" ? f.timeout && deadline !== undefined && budget.clamped : cutByCaller(f, deadline, perRequest)) return undefined;
 			if (kind === "document" && f.timeout) {
 				// The server is slow with documents: that does not say it is down, so queries keep working.
 				// A real document timeout pauses document embedding for a short while.
@@ -407,7 +415,7 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 			return { ...info };
 		} catch (e) {
 			const f = e instanceof Fail ? e : new Fail("unreachable", String((e as any)?.message ?? e));
-			if (f.timeout && deadline !== undefined && budget.cut) return undefined;
+			if (cutByCaller(f, deadline, use.timeoutMs)) return undefined;
 			record(use.url, f.state, { error: f.message, retrySec: f.retrySec });
 			return undefined;
 		}

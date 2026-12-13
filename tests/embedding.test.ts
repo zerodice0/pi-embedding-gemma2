@@ -487,17 +487,20 @@ test("deadline: a query cut short by the caller's deadline, or with no time left
 	}
 });
 
-test("deadline: a caller deadline as long as timeoutMs still counts a hung server", async () => {
-	const s = fakeServer({ queryDelayMs: 1500 });
-	try {
-		writeConfig({ mode: "on", url: s.url, timeoutMs: 300 });
-		// The settings' timeoutMs passed as the deadline gives the request its full time: the timeout is the server's.
-		expect(await embedQueries(["car"], { deadlineMs: 300 })).toBeUndefined();
-		const st = embeddingStatus();
-		expect(st.state).toBe("unreachable");
-		expect(st.retryAt! - Date.now()).toBeGreaterThan(UNREACHABLE_BACKOFF_MS - 5000);
-	} finally {
-		s.stop();
+test("deadline: a caller deadline as long as timeoutMs still counts a hung server, even after a slow /health", async () => {
+	for (const healthDelayMs of [0, 400]) {
+		const s = fakeServer({ queryDelayMs: 3000, healthDelayMs });
+		try {
+			resetEmbeddingState();
+			writeConfig({ mode: "on", url: s.url, timeoutMs: 1000 });
+			// The settings' timeoutMs passed as the deadline is the caller's whole budget, not a cut: the timeout is the server's.
+			expect(await embedQueries(["car"], { deadlineMs: 1000 })).toBeUndefined();
+			const st = embeddingStatus();
+			expect(st.state).toBe("unreachable");
+			expect(st.retryAt! - Date.now()).toBeGreaterThan(UNREACHABLE_BACKOFF_MS - 5000);
+		} finally {
+			s.stop();
+		}
 	}
 });
 
