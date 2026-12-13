@@ -79,6 +79,10 @@ The event is `embedding:connect`. The consumer emits `{ want: 1, reply }`. A com
 
 The API does not throw or reject. `embedQueries` and `embedDocuments` return `undefined` if embeddings are off, unconfigured, invalid, backing off, or a request fails or times out. Use `status()` or `statusLine()` for the cause. `probe()` checks the server unless it is backing off. Each result has its own shallow copy of `info`; use `model`, `dim` and `docFormat` to decide whether cached vectors still match.
 
+To key a vector cache before the first search, call `serverInfo()` instead of embedding a dummy query. It returns the same `info` from a recent answer or `GET /health`, embeds nothing and never opens the first-use question that `embedQueries` may open. Providers before 0.2.0 lack it, so check that it exists (`api.serverInfo?.()`).
+
+Options that are not usable numbers count as not given: a `batch` or `timeoutMs` that is not a positive finite number, or a `deadlineMs` that is not finite. A `deadlineMs` of zero or less returns `undefined` at once without sending anything.
+
 ## Use outside pi
 
 Import `api.ts` from a checkout or installed copy in a TypeScript-capable runtime. No pi runtime or event bus is required. Pass the agent directory explicitly (a path or a callback returning it).

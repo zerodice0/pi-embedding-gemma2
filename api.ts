@@ -30,6 +30,9 @@ export function createEmbeddingService({ agentDir, provider = packageVersion }: 
 		async probe() {
 			try { return await client.probeEmbedding(); } catch { return client.embeddingStatus(); }
 		},
+		async serverInfo(opts) {
+			try { return await client.currentServerInfo(opts); } catch { return undefined; }
+		},
 		async embedQueries(texts, opts) {
 			try { return await client.embedQueries(texts, opts); } catch { return undefined; }
 		},

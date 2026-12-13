@@ -141,6 +141,8 @@ test("first query starts the question without waiting; a saved address works on 
 		const api = connectEmbedding(pi)!;
 		await api.embedDocuments([{ title: "Car", text: "Vehicle" }]);
 		await api.probe();
+		// Looking up the server's model to key a cache is not a search: it never asks.
+		expect(await api.serverInfo!()).toBeUndefined();
 		expect(asked).toHaveLength(0);
 		// This must finish without the selection promise being resolved.
 		expect(await api.embedQueries(["car"])).toBeUndefined();

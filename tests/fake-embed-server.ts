@@ -40,6 +40,8 @@ export interface FakeOptions {
 	healthDelayMs?: number;
 	queryDelayMs?: number;
 	docDelayMs?: number;
+	/** /embed answers vectors whose first component is NaN. */
+	nanVectors?: boolean;
 }
 
 export function fakeServer(options: FakeOptions = {}) {
@@ -68,7 +70,11 @@ export function fakeServer(options: FakeOptions = {}) {
 				if (body.kind === "document") docTitles.push(...body.docs.map((d: any) => d.title));
 				return Response.json({
 					model: opt.model, dim: opt.dim, encoding: "f32-b64", cached: 0, ms: 1,
-					vectors: items.map((t) => b64(opt.dim === 768 ? encode(t) : new Float32Array(opt.dim!))),
+					vectors: items.map((t) => {
+						const v = opt.dim === 768 ? encode(t) : new Float32Array(opt.dim!);
+						if (opt.nanVectors) v[0] = Number.NaN;
+						return b64(v);
+					}),
 				});
 			}
 			return Response.json({ error: "not found" }, { status: 404 });

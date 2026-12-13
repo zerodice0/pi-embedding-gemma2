@@ -14,6 +14,8 @@ export const DOC_RETRY_MS = 30 * 1000;
 const DEFAULT_RETRY_SEC = 5;
 const INFO_TTL_MS = 10 * 60 * 1000;
 const SERVER_NAME = "eg-embed";
+/** How much shorter than its per-request timeout a request must be to count as cut short by the caller's deadline. */
+const CUT_SLACK_MS = 100;
 /** A connection test may need a cold server; it waits at least this long. */
 export const TEST_MIN_TIMEOUT_MS = 5000;
 
@@ -69,6 +71,12 @@ class Budget {
 	private readonly end: number;
 	/** The last timeout handed out was set by the deadline (it was no longer than the per-request timeout), not by the per-request timeout. */
 	clamped = false;
+	/**
+	 * The last timeout handed out was clearly shorter than the per-request timeout because of the deadline. A caller
+	 * that passes the settings' timeoutMs as its deadline still gives its first request the full time, so a timeout
+	 * there is the server's.
+	 */
+	cut = false;
 	constructor(totalMs: number | undefined) {
 		this.end = totalMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + totalMs;
 	}
@@ -76,6 +84,7 @@ class Budget {
 	next(perRequest: number): number {
 		const left = this.end - Date.now();
 		this.clamped = left <= perRequest;
+		this.cut = left < perRequest - CUT_SLACK_MS;
 		if (left < 1) throw new Fail("unreachable", "제한 시간 안에 끝내지 못함", undefined, true);
 		return Math.min(perRequest, left);
 	}
@@ -139,8 +148,24 @@ function decodeVector(b64: unknown, dim: number): Float32Array {
 	if (buf.length !== dim * 4) throw new Fail("invalid", `벡터 길이가 ${dim * 4}바이트가 아님 (${buf.length})`);
 	const view = new DataView(buf.buffer, buf.byteOffset, buf.length);
 	const out = new Float32Array(dim);
-	for (let i = 0; i < dim; i++) out[i] = view.getFloat32(i * 4, true);
+	for (let i = 0; i < dim; i++) {
+		const v = view.getFloat32(i * 4, true);
+		// A NaN or infinite component would poison every cosine score computed from this vector.
+		if (!Number.isFinite(v)) throw new Fail("invalid", "벡터에 NaN이나 무한대 값이 있음");
+		out[i] = v;
+	}
 	return out;
+}
+
+/** A positive finite number, or undefined (NaN, infinities, zero, negatives and non-numbers are "not given"). */
+function positive(v: unknown): number | undefined {
+	return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+}
+
+/** Requests per call: `batch` rounded down and kept within 1..MAX_BATCH; anything unusable means MAX_BATCH. */
+function batchSize(batch: unknown): number {
+	const b = positive(batch);
+	return b === undefined ? MAX_BATCH : Math.min(MAX_BATCH, Math.max(1, Math.floor(b)));
 }
 
 async function embedRequest(url: string, body: Raw, count: number, timeoutMs: number): Promise<{ vectors: Float32Array[]; model: string; ms: number }> {
@@ -283,6 +308,15 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 		return info;
 	}
 
+	/**
+	 * The deadline a caller passed, normalized. `undefined`: none given (anything but a finite number counts as none).
+	 * `0`: the caller has no time left, so nothing is sent and nothing is held against the server.
+	 */
+	function callerDeadline(deadlineMs: unknown): number | undefined {
+		if (typeof deadlineMs !== "number" || !Number.isFinite(deadlineMs)) return undefined;
+		return deadlineMs > 0 ? deadlineMs : 0;
+	}
+
 	async function embedWith(
 		kind: "query" | "document",
 		build: (info: EmbeddingInfo) => { requests: { body: Raw; count: number }[] },
@@ -290,8 +324,10 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 	): Promise<EmbedResult | undefined> {
 		const use = usable(kind);
 		if (!use) return undefined;
-		const perRequest = opts.timeoutMs ?? use.timeoutMs;
-		const budget = new Budget(opts.deadlineMs ?? (kind === "query" ? use.timeoutMs : undefined));
+		const perRequest = positive(opts.timeoutMs) ?? use.timeoutMs;
+		const deadline = callerDeadline(opts.deadlineMs);
+		if (deadline === 0) return undefined;
+		const budget = new Budget(deadline ?? (kind === "query" ? use.timeoutMs : undefined));
 		let phase: "health" | "embed" = "health";
 		try {
 			let info = await serverInfo(use.url, perRequest, budget);
@@ -313,10 +349,12 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 			return { vectors, info: { ...info }, ms };
 		} catch (e) {
 			const f = e instanceof Fail ? e : new Fail("unreachable", String((e as any)?.message ?? e));
+			// A request cut short by a deadline the caller passed says nothing about the server. Without one, a query's
+			// deadline is the settings' timeoutMs, and running out of it counts as a query timeout.
+			if (f.timeout && deadline !== undefined && (kind === "document" ? budget.clamped : budget.cut)) return undefined;
 			if (kind === "document" && f.timeout) {
-				// The caller's own deadline ran out, or the server is slow with documents: neither says the server is down,
-				// so queries keep working. Only a real document timeout pauses document embedding for a short while.
-				if (budget.clamped) return undefined;
+				// The server is slow with documents: that does not say it is down, so queries keep working.
+				// A real document timeout pauses document embedding for a short while.
 				if (phase === "embed") {
 					s.docBackoff[use.url] = { until: Date.now() + DOC_RETRY_MS, error: f.message };
 					return undefined;
@@ -334,7 +372,7 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 	 */
 	function embedQueries(texts: string[], opts: EmbedOptions = {}): Promise<EmbedResult | undefined> {
 		if (!texts.length) return Promise.resolve(undefined);
-		const batch = Math.min(MAX_BATCH, Math.max(1, opts.batch ?? MAX_BATCH));
+		const batch = batchSize(opts.batch);
 		return embedWith("query", () => ({ requests: chunks(texts, batch).map((t) => ({ body: { kind: "query", texts: t }, count: t.length })) }), opts);
 	}
 
@@ -346,8 +384,33 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 	 */
 	function embedDocuments(docs: { title: string; text: string }[], opts: EmbedOptions = {}): Promise<EmbedResult | undefined> {
 		if (!docs.length) return Promise.resolve(undefined);
-		const batch = Math.min(MAX_BATCH, Math.max(1, opts.batch ?? MAX_BATCH));
+		const batch = batchSize(opts.batch);
 		return embedWith("document", () => ({ requests: chunks(docs, batch).map((d) => ({ body: { kind: "document", docs: d }, count: d.length })) }), opts);
+	}
+
+	/**
+	 * The server's model, dimensions and document format, without embedding anything: from the last answer
+	 * when it is recent, otherwise from `GET /health`. Returns undefined, never throws, when the server cannot
+	 * be used. Failures count like a query's; a deadline the caller passed is not held against the server.
+	 */
+	async function currentServerInfo(opts: { deadlineMs?: number } = {}): Promise<EmbeddingInfo | undefined> {
+		const use = usable("query");
+		if (!use) return undefined;
+		const deadline = callerDeadline(opts.deadlineMs);
+		if (deadline === 0) return undefined;
+		const budget = new Budget(deadline ?? use.timeoutMs);
+		const cached = s.info[use.url];
+		try {
+			const info = await serverInfo(use.url, use.timeoutMs, budget);
+			// Only an answer from the server says it is up; a cached answer leaves the status as it was.
+			if (s.info[use.url] !== cached) record(use.url, "ok", { latencyMs: s.last[use.url]?.latencyMs });
+			return { ...info };
+		} catch (e) {
+			const f = e instanceof Fail ? e : new Fail("unreachable", String((e as any)?.message ?? e));
+			if (f.timeout && deadline !== undefined && budget.cut) return undefined;
+			record(use.url, f.state, { error: f.message, retrySec: f.retrySec });
+			return undefined;
+		}
 	}
 
 	/** Look at the server now unless it is being left alone, so a status display is current. Never throws. */
@@ -360,6 +423,6 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 	return {
 		resetEmbeddingState, record, checkHealth, embeddingStatus,
 		embeddingStatusLine: (status = embeddingStatus()) => embeddingStatusLine(status),
-		embedQueries, embedDocuments, probeEmbedding,
+		embedQueries, embedDocuments, probeEmbedding, currentServerInfo,
 	};
 }

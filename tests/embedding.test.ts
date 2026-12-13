@@ -31,7 +31,7 @@ const embeddingConfigPath = () => configPath(agentDir);
 const loadEmbeddingConfig = () => loadConfig(agentDir);
 const updateEmbeddingConfig = (mutate: Parameters<typeof updateConfig>[1]) => updateConfig(agentDir, mutate);
 const client = createEmbeddingClient(() => agentDir);
-const { checkHealth, embedDocuments, embedQueries, embeddingStatus, embeddingStatusLine, resetEmbeddingState } = client;
+const { checkHealth, currentServerInfo, embedDocuments, embedQueries, embeddingStatus, embeddingStatusLine, resetEmbeddingState } = client;
 const { embeddingSettings, askEmbeddingChoice } = createEmbeddingScreens(() => agentDir, client);
 
 const writeConfig = (c: unknown) => fs.writeFileSync(embeddingConfigPath(), typeof c === "string" ? c : JSON.stringify(c));
@@ -464,6 +464,102 @@ test("deadline: a refused connection and a query timeout still pause everything 
 	expect(st.state).toBe("unreachable");
 	expect(st.retryAt! - Date.now()).toBeGreaterThan(UNREACHABLE_BACKOFF_MS - 5000);
 	expect(await embedQueries(["car"])).toBeUndefined();
+});
+
+test("deadline: a query cut short by the caller's deadline, or with no time left, is not held against the server", async () => {
+	const s = fakeServer({ queryDelayMs: 400 });
+	try {
+		writeConfig({ mode: "on", url: s.url, timeoutMs: 2000 });
+		expect(await embedQueries(["car"])).toBeDefined();
+		const t0 = Date.now();
+		expect(await embedQueries(["car"], { deadlineMs: 150 })).toBeUndefined();
+		expect(Date.now() - t0).toBeLessThan(500);
+		expect(embeddingStatus()).toMatchObject({ state: "ok", retryAt: undefined });
+		const before = s.embedRequests().length;
+		for (const deadlineMs of [0, -5]) expect(await embedQueries(["car"], { deadlineMs })).toBeUndefined();
+		expect(await embedDocuments(DOCS, { deadlineMs: 0 })).toBeUndefined();
+		// Nothing was sent and nothing was held against the server.
+		expect(s.embedRequests().length).toBe(before);
+		expect(embeddingStatus()).toMatchObject({ state: "ok", retryAt: undefined, docRetryAt: undefined });
+		expect((await embedQueries(["car"]))?.vectors).toHaveLength(1);
+	} finally {
+		s.stop();
+	}
+});
+
+test("deadline: a caller deadline as long as timeoutMs still counts a hung server", async () => {
+	const s = fakeServer({ queryDelayMs: 1500 });
+	try {
+		writeConfig({ mode: "on", url: s.url, timeoutMs: 300 });
+		// The settings' timeoutMs passed as the deadline gives the request its full time: the timeout is the server's.
+		expect(await embedQueries(["car"], { deadlineMs: 300 })).toBeUndefined();
+		const st = embeddingStatus();
+		expect(st.state).toBe("unreachable");
+		expect(st.retryAt! - Date.now()).toBeGreaterThan(UNREACHABLE_BACKOFF_MS - 5000);
+	} finally {
+		s.stop();
+	}
+});
+
+test("options: a batch, timeout or deadline that is not a usable number counts as not given", async () => {
+	const s = fakeServer();
+	try {
+		writeConfig({ mode: "on", url: s.url, timeoutMs: 2000 });
+		const docs = [...DOCS, { title: "c", text: "tree" }];
+		for (const batch of [Number.NaN, 0, -1, Number.POSITIVE_INFINITY, 1.7, "2" as unknown as number]) {
+			const r = await embedDocuments(docs, { batch });
+			expect(r?.vectors).toHaveLength(docs.length);
+		}
+		for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, "1" as unknown as number]) {
+			expect((await embedQueries(["car"], { deadlineMs: bad }))?.vectors).toHaveLength(1);
+			expect((await embedQueries(["car"], { timeoutMs: bad }))?.vectors).toHaveLength(1);
+			expect((await embedDocuments(DOCS, { deadlineMs: bad, timeoutMs: bad }))?.vectors).toHaveLength(2);
+		}
+		expect(embeddingStatus()).toMatchObject({ state: "ok", retryAt: undefined, docRetryAt: undefined });
+	} finally {
+		s.stop();
+	}
+});
+
+test("embed: a vector with a NaN or infinite component makes the answer invalid", async () => {
+	const s = fakeServer({ nanVectors: true });
+	try {
+		writeConfig({ mode: "on", url: s.url, timeoutMs: 2000 });
+		expect(await embedQueries(["car"])).toBeUndefined();
+		expect(embeddingStatus()).toMatchObject({ state: "invalid" });
+		expect(embeddingStatus().error).toContain("NaN");
+	} finally {
+		s.stop();
+	}
+});
+
+test("server info: model and format without embedding anything, cached while recent, undefined when unusable", async () => {
+	const s = fakeServer();
+	try {
+		expect(await currentServerInfo()).toBeUndefined();
+		expect(s.log).toHaveLength(0);
+		writeConfig({ mode: "on", url: s.url, timeoutMs: 2000 });
+		const info = await currentServerInfo();
+		expect(info).toMatchObject({ model: "test/embed-1", dim: 768, docFormat: "title: {title} | text: {text}" });
+		expect(embeddingStatus().state).toBe("ok");
+		// A second call uses the recent answer; neither call embeds anything.
+		expect(await currentServerInfo()).toEqual(info!);
+		expect(s.log.map((l) => l.path)).toEqual(["/health"]);
+		// The caller's copy is its own.
+		info!.model = "changed";
+		expect((await currentServerInfo())?.model).toBe("test/embed-1");
+		expect(await currentServerInfo({ deadlineMs: 0 })).toBeUndefined();
+		writeConfig({ mode: "off", url: s.url });
+		expect(await currentServerInfo()).toBeUndefined();
+	} finally {
+		s.stop();
+	}
+	const dead = fakeServer();
+	const url = dead.url;
+	dead.stop();
+	writeConfig({ mode: "on", url, timeoutMs: 300 });
+	expect(await currentServerInfo()).toBeUndefined();
+	expect(embeddingStatus()).toMatchObject({ state: "unreachable" });
 });
 
 // ---------------------------------------------------------------- lock files

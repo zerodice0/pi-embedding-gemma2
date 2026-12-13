@@ -79,6 +79,9 @@ export interface EmbedOptions {
 	deadlineMs?: number;
 	/** Documents per request, at most `maxBatch`. */
 	batch?: number;
+	// A `timeoutMs` or `batch` that is not a positive finite number, or a `deadlineMs` that is not finite, counts as not
+	// given. A `deadlineMs` of zero or less means no time is left: nothing is sent and the call returns undefined without
+	// counting against the server, and neither does a request that the caller's deadline cut short.
 }
 
 /**
@@ -100,6 +103,13 @@ export interface EmbeddingApi {
 	statusLine(status?: EmbeddingStatus): string;
 	/** Contact the server now unless it is being left alone, so a status display is current. */
 	probe(): Promise<EmbeddingStatus>;
+	/**
+	 * The server's model, dimensions and document format without embedding anything (a recent answer, or
+	 * `GET /health`), for keying a vector cache before any search. Unlike `embedQueries` it never opens the
+	 * first-use question. `undefined` when the server cannot be used. Added after the first release of
+	 * version 1, so an older provider lacks it: check that it exists before calling it.
+	 */
+	serverInfo?(opts?: { deadlineMs?: number }): Promise<EmbeddingInfo | undefined>;
 	/** Embed search queries. Overall deadline `opts.deadlineMs`, default the settings' `timeoutMs`. */
 	embedQueries(texts: string[], opts?: EmbedOptions): Promise<EmbedResult | undefined>;
 	/** Embed documents. `opts.deadlineMs` is what is left of the caller's budget; without it there is no overall deadline. */
