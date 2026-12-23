@@ -31,7 +31,9 @@ server/install.sh --listen 127.0.0.1,192.0.2.7 --port 18765  # example private-n
 
 **The server has no login or token. The listen address is its access control.** Use loopback for local use, or bind to a trusted private network such as a VPN. Anyone who can reach the port can use the server. Do not expose it to an untrusted network.
 
-The installer uses `uv` to create a virtual environment and download `google/embeddinggemma-2` (768 dimensions). It writes systemd user units on Linux or a LaunchAgent on macOS, then prints the commands to activate them. It does not start the service. The Python server starts on the first connection and exits after 15 idle minutes. It keeps a content-addressed document cache in SQLite.
+The installer uses `uv` to create a virtual environment and download `google/embeddinggemma-2` (768 dimensions). It writes systemd user units on Linux or a LaunchAgent on macOS, then prints the commands to activate them. It does not start the service. The Python server starts on the first connection and exits after 30 idle minutes (`EG_IDLE_MIN` in the service file). It keeps a content-addressed cache of document and query vectors in SQLite. The keys are hashes; the texts are not stored. While the model loads, the server already answers requests whose vectors are all in that cache.
+
+To update an existing installation, copy `server/eg_embed_server.py` over the installed file, rerun `server/install.sh --skip-venv` with the installation's `--listen`, `--port` and `--dir` values, reload the service manager and stop the running server. The next request starts the new version. Cached document vectors stay valid.
 
 ### Migrate the old macOS LaunchAgent
 
@@ -46,8 +48,8 @@ An existing `dev.pi-autolearn.eg-embed` LaunchAgent can keep serving the same pr
 
 ## HTTP protocol
 
-- `GET /health` reports `name: "eg-embed"`, `model`, `dim`, `doc_format`, `query_prompt`, `ready`, and server details such as `version` and `device`.
-- `POST /embed` takes `{ "kind": "query", "texts": ["..."] }` or `{ "kind": "document", "docs": [{ "title": "...", "text": "..." }] }`, up to 64 inputs per request. It returns `model`, `dim`, `encoding: "f32-b64"`, `vectors`, `cached` and `ms`. Each vector is an L2-normalized little-endian float32 array encoded as base64. A loading server may reply with HTTP 503 and `retry_after_sec`.
+- `GET /health` reports `name: "eg-embed"`, `model`, `dim`, `doc_format`, `query_prompt`, `ready`, `serves_cached`, and server details such as `version` and `device`.
+- `POST /embed` takes `{ "kind": "query", "texts": ["..."] }` or `{ "kind": "document", "docs": [{ "title": "...", "text": "..." }] }`, up to 64 inputs per request. It returns `model`, `dim`, `encoding: "f32-b64"`, `vectors`, `cached` and `ms`. Each vector is an L2-normalized little-endian float32 array encoded as base64. `cached` counts the vectors that came from the cache. A loading server replies with HTTP 503 and `retry_after_sec` unless it has every requested vector cached.
 
 ## Client settings
 

@@ -30,7 +30,7 @@ omp cuts the first line of a dialog title to the dialog's width and wraps the fo
 
 ## Protocol and time budgets
 
-`GET /health` reports `{name, version, model, dtype, device, dim, dims, query_prompt, doc_format, ready, error, cache_entries, uptime_sec, pid}`. The client accepts `name === "eg-embed"`, `dim === 768`, and nonempty `doc_format` and `query_prompt`. It caches valid metadata for 10 minutes. A connection test additionally embeds a short query to verify the server works.
+`GET /health` reports `{name, version, model, dtype, device, dim, dims, query_prompt, doc_format, ready, serves_cached, error, cache_entries, uptime_sec, pid}`. The client accepts `name === "eg-embed"`, `dim === 768`, and nonempty `doc_format` and `query_prompt`. It caches valid metadata for 10 minutes. A connection test additionally embeds a short query to verify the server works.
 
 `POST /embed` accepts a query list or a document list of `{title, text}` pairs, up to 64 per request, and an optional `dim`. It returns `{model, dim, encoding, vectors, cached, ms}` or a loading response with HTTP 503 and `retry_after_sec`. Vector encoding is L2-normalized little-endian float32 in base64. The provider divides larger lists into batches and rejects an answer with the wrong number of vectors, the wrong length or a NaN or infinite component as invalid.
 
@@ -38,8 +38,18 @@ The query deadline (`opts.deadlineMs`, default `timeoutMs`) covers both a metada
 
 `status()` reads current settings and reports `off`, `unset`, `unchecked`, `ok`, `loading`, `unreachable`, or `invalid` using the last outcome. It makes no HTTP requests. `probe()` respects the server's retry window. Embedding failures return `undefined` so consumers can return useful search results without waiting indefinitely or receiving a rejected promise.
 
+## Latency
+
+Encoding text the server has not seen is model compute, about 50 to 60 ms for a short query on a four-thread CPU server, and nothing around it can remove that. The other costs are avoided:
+
+- Each client instance keeps the vectors of its last 256 distinct queries, keyed by server URL, model, query prompt and text. A repeated query sends no request while the server metadata is fresh; it still asks `/health` once the 10 minutes are over, and settings, backoff and deadlines apply first. Callers get copies.
+- The server stores query vectors next to document vectors in SQLite, so other processes and later server runs reuse them.
+- `serves_cached: true` in `/health` says that a loading server answers requests it can serve from its cache. The client then sends the request instead of waiting for `ready`; a 503 means something was missing. Servers without the field are left alone until they are ready.
+- On a CPU the server encodes one document at a time. Batches gain nothing there because shorter texts are padded, and a waiting query would wait for the whole batch. `EG_DOC_BATCH` overrides this.
+- The server exits after 30 idle minutes, not 15: a cold start takes 8 to 16 seconds, and a client that came back about every 16 minutes hit one each time.
+
 ## Vector caches
 
-The provider does not cache consumers' vectors. Each consumer decides how to store a vector, detect content changes, and rebuild its own cache. Results preserve `model`, `dim`, `docFormat` and `queryPrompt`; changing a returned `info` object cannot change cached server metadata.
+The provider does not store consumers' document vectors. Each consumer decides how to store a vector, detect content changes, and rebuild its own cache. Results preserve `model`, `dim`, `docFormat` and `queryPrompt`; changing a returned `info` object cannot change cached server metadata.
 
 For example, pi-autolearn sends one document per lesson, using its title and `${topic}\n${body}` as the text. Its vector cache is outside the vault, in `<agent dir>/cache/autolearn-embeddings/`, keyed by a hash of the vault path. Entries use model, document format, title, topic and body. The consumer rebuilds when the model, dimension or format changes, and it can fill missing vectors in the background while returning keyword results. The consumer, not the provider, owns single-writer locking and read-only access for team members. This keeps embedding transport separate from search and cache policy.

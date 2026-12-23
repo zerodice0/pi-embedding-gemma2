@@ -124,7 +124,7 @@ if [ "$OS" = "Linux" ]; then
 	cat <<MSG
 
 Installed. Nothing is running yet. To start the socket (the server starts on the first request and
-exits after 15 idle minutes):
+exits after 30 idle minutes):
 
   systemctl --user daemon-reload
   systemctl --user enable --now eg-embed.socket
@@ -146,7 +146,7 @@ else
 	cat <<MSG
 
 Installed. Nothing is running yet. To register the agent (the server starts on the first request and
-exits after 15 idle minutes):
+exits after 30 idle minutes):
 
   launchctl bootstrap gui/\$(id -u) "$AGENTS/$LABEL.plist"
   # to remove it later:  launchctl bootout gui/\$(id -u)/$LABEL

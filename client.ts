@@ -13,20 +13,29 @@ export const UNREACHABLE_BACKOFF_MS = 5 * 60 * 1000;
 export const DOC_RETRY_MS = 30 * 1000;
 const DEFAULT_RETRY_SEC = 5;
 const INFO_TTL_MS = 10 * 60 * 1000;
+const QUERY_CACHE_SIZE = 256;
 const SERVER_NAME = "eg-embed";
+const NATIVE_LITTLE_ENDIAN = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
 /** How much shorter than the per-request timeout a caller's deadline must be to count as cutting requests short. */
 const CUT_SLACK_MS = 100;
 /** A connection test may need a cold server; it waits at least this long. */
 export const TEST_MIN_TIMEOUT_MS = 5000;
 
 type Failure = "loading" | "unreachable" | "invalid";
+type ServerInfo = { info: EmbeddingInfo; loading: boolean };
 interface ClientState {
 	/** Per server address: the last outcome, and the time before which the server is not tried. */
 	last: Record<string, { state: "ok" | Failure; error?: string; latencyMs?: number }>;
 	backoff: Record<string, { until: number }>;
 	/** Per server address: document embedding is paused until then after a document timeout (queries are not). */
 	docBackoff: Record<string, { until: number; error: string }>;
-	info: Record<string, { info: EmbeddingInfo; at: number }>;
+	info: Record<string, ServerInfo & { at: number }>;
+	queryCache: Map<string, Float32Array>;
+}
+
+function queryCachePrefix(url: string, info?: EmbeddingInfo): string {
+	const prefix = `${JSON.stringify(url)}\n`;
+	return info ? `${prefix}${JSON.stringify([info.model, info.queryPrompt])}\n` : prefix;
 }
 
 /** One line for a status display. */
@@ -114,7 +123,7 @@ async function call(url: string, route: string, timeoutMs: number, body?: unknow
 	return { status: res.status, json };
 }
 
-function readInfo(h: any): EmbeddingInfo {
+function readInfo(h: unknown, allowLoading: boolean): ServerInfo {
 	if (!isObj(h)) throw new Fail("invalid", "서버가 /health에 JSON 객체로 답하지 않음");
 	if (h.name !== SERVER_NAME) throw new Fail("invalid", `${SERVER_NAME} 서버가 아님 (name: ${JSON.stringify(h.name)})`);
 	if (h.dim !== EMBEDDING_DIM) throw new Fail("invalid", `벡터 차원이 ${EMBEDDING_DIM}이(가) 아님 (dim: ${JSON.stringify(h.dim)})`);
@@ -128,30 +137,33 @@ function readInfo(h: any): EmbeddingInfo {
 	};
 	if (typeof h.version === "string") info.version = h.version;
 	if (typeof h.device === "string") info.device = h.device;
-	if (h.ready === false) {
+	const loading = h.ready === false;
+	if (loading) {
 		if (typeof h.error === "string" && h.error) throw new Fail("unreachable", `서버가 모델을 읽지 못함: ${h.error}`);
-		throw new Fail("loading", "서버가 모델을 읽는 중", DEFAULT_RETRY_SEC);
+		if (!allowLoading || h.serves_cached !== true || h.error != null) throw new Fail("loading", "서버가 모델을 읽는 중", DEFAULT_RETRY_SEC);
 	}
-	return info;
+	return { info, loading };
 }
 
-async function fetchInfo(url: string, timeoutMs: number): Promise<EmbeddingInfo> {
+async function fetchInfo(url: string, timeoutMs: number, allowLoading = false): Promise<ServerInfo> {
 	const { status, json } = await call(url, "/health", timeoutMs);
 	if (status !== 200) throw new Fail(status === 404 ? "invalid" : "unreachable", `/health가 HTTP ${status}로 답함`);
-	return readInfo(json);
+	return readInfo(json, allowLoading);
 }
 
 function decodeVector(b64: unknown, dim: number): Float32Array {
 	if (typeof b64 !== "string") throw new Fail("invalid", "벡터가 base64 문자열이 아님");
 	const buf = Buffer.from(b64, "base64");
 	if (buf.length !== dim * 4) throw new Fail("invalid", `벡터 길이가 ${dim * 4}바이트가 아님 (${buf.length})`);
-	const view = new DataView(buf.buffer, buf.byteOffset, buf.length);
 	const out = new Float32Array(dim);
+	if (NATIVE_LITTLE_ENDIAN && buf.byteOffset % 4 === 0) {
+		out.set(new Float32Array(buf.buffer, buf.byteOffset, dim));
+	} else {
+		const view = new DataView(buf.buffer, buf.byteOffset, buf.length);
+		for (let i = 0; i < dim; i++) out[i] = view.getFloat32(i * 4, true);
+	}
 	for (let i = 0; i < dim; i++) {
-		const v = view.getFloat32(i * 4, true);
-		// A NaN or infinite component would poison every cosine score computed from this vector.
-		if (!Number.isFinite(v)) throw new Fail("invalid", "벡터에 NaN이나 무한대 값이 있음");
-		out[i] = v;
+		if (!Number.isFinite(out[i])) throw new Fail("invalid", "벡터에 NaN이나 무한대 값이 있음");
 	}
 	return out;
 }
@@ -167,7 +179,10 @@ function batchSize(batch: unknown): number {
 	return b === undefined ? MAX_BATCH : Math.min(MAX_BATCH, Math.max(1, Math.floor(b)));
 }
 
-async function embedRequest(url: string, body: Raw, count: number, timeoutMs: number): Promise<{ vectors: Float32Array[]; model: string; ms: number }> {
+type EmbedResponse = { vectors: Float32Array[]; model: string; ms: number };
+type SendEmbed = (body: Raw, count: number) => Promise<EmbedResponse>;
+
+async function embedRequest(url: string, body: Raw, count: number, timeoutMs: number): Promise<EmbedResponse> {
 	const t0 = Date.now();
 	const { status, json } = await call(url, "/embed", timeoutMs, body);
 	const ms = Date.now() - t0;
@@ -200,24 +215,81 @@ export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
 	let na = 0;
 	let nb = 0;
 	for (let i = 0; i < n; i++) {
-		dot += a[i] * b[i];
-		na += a[i] * a[i];
-		nb += b[i] * b[i];
+		const x = a[i], y = b[i];
+		dot += x * y;
+		na += x * x;
+		nb += y * y;
 	}
 	return na && nb ? dot / Math.sqrt(na * nb) : 0;
 }
 
+type Match = { index: number; score: number };
+
+function compareScores(a: number, b: number): number {
+	if (a > b) return -1;
+	if (a < b) return 1;
+	if (a === b) return 0;
+	return Number.isNaN(a) ? Number.isNaN(b) ? 0 : 1 : -1;
+}
+
+const compareMatches = (a: Match, b: Match) => compareScores(a.score, b.score) || a.index - b.index;
+
 /** The `k` vectors closest to `query` by cosine, best first; ties keep their input order. */
-export function topK(query: ArrayLike<number>, vectors: ArrayLike<number>[], k: number): { index: number; score: number }[] {
-	return vectors
-		.map((v, index) => ({ index, score: cosine(query, v) }))
-		.sort((x, y) => y.score - x.score || x.index - y.index)
-		.slice(0, Math.max(0, k));
+export function topK(query: ArrayLike<number>, vectors: ArrayLike<number>[], k: number): Match[] {
+	const limit = Math.min(Math.trunc(k), vectors.length);
+	if (!(limit > 0)) return [];
+	const n = query.length;
+	let queryNorm: number | undefined;
+	function score(v: ArrayLike<number>): number {
+		if (v.length !== n) return cosine(query, v);
+		if (queryNorm === undefined) {
+			let norm = 0;
+			for (let i = 0; i < n; i++) {
+				const x = query[i];
+				norm += x * x;
+			}
+			queryNorm = norm;
+		}
+		let dot = 0, norm = 0;
+		for (let i = 0; i < n; i++) {
+			const x = v[i];
+			dot += query[i] * x;
+			norm += x * x;
+		}
+		return queryNorm && norm ? dot / Math.sqrt(queryNorm * norm) : 0;
+	}
+
+	const best: Match[] = [];
+	for (let index = 0; index < limit; index++) best.push({ index, score: score(vectors[index]) });
+	if (limit === vectors.length) return best.sort(compareMatches);
+
+	// Keep the worst selected match at the root, so only better candidates enter the heap.
+	function siftDown(index: number): void {
+		const m = best[index];
+		for (let child = index * 2 + 1; child < limit; child = index * 2 + 1) {
+			if (child + 1 < limit && compareMatches(best[child], best[child + 1]) < 0) child++;
+			if (compareMatches(m, best[child]) >= 0) break;
+			best[index] = best[child];
+			index = child;
+		}
+		best[index] = m;
+	}
+	for (let i = Math.floor(limit / 2) - 1; i >= 0; i--) siftDown(i);
+	for (let index = limit; index < vectors.length; index++) {
+		const s = score(vectors[index]);
+		const worst = best[0];
+		// Every new index comes after all selected indices, so a tie cannot improve the result.
+		if (compareScores(s, worst.score) >= 0) continue;
+		worst.score = s;
+		worst.index = index;
+		siftDown(0);
+	}
+	return best.sort(compareMatches);
 }
 
 /** One independent client; no in-memory state is shared with older embedding copies. */
 export function createEmbeddingClient(agentDir: string | (() => string)) {
-	const s: ClientState = { last: {}, backoff: {}, docBackoff: {}, info: {} };
+	const s: ClientState = { last: {}, backoff: {}, docBackoff: {}, info: {}, queryCache: new Map() };
 
 	/** Forget the in-memory state (tests, and a settings change that should be tried at once). */
 	function resetEmbeddingState(url?: string): void {
@@ -226,12 +298,17 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 			s.backoff = {};
 			s.docBackoff = {};
 			s.info = {};
+			s.queryCache.clear();
 			return;
 		}
 		delete s.last[url];
 		delete s.backoff[url];
 		delete s.docBackoff[url];
 		delete s.info[url];
+		const prefix = queryCachePrefix(url);
+		for (const key of s.queryCache.keys()) {
+			if (key.startsWith(prefix)) s.queryCache.delete(key);
+		}
 	}
 
 	function record(url: string, state: "ok" | Failure, o: { error?: string; latencyMs?: number; retrySec?: number } = {}): void {
@@ -274,10 +351,10 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 		// One deadline for /health and the test query together.
 		const budget = new Budget(timeoutMs);
 		try {
-			const info = await fetchInfo(target, budget.next(timeoutMs));
+			const { info } = await fetchInfo(target, budget.next(timeoutMs));
 			const r = await embedRequest(target, { kind: "query", texts: ["health check"] }, 1, budget.next(timeoutMs));
 			const full = { ...info, model: r.model !== "unknown" ? r.model : info.model };
-			s.info[target] = { info: full, at: Date.now() };
+			s.info[target] = { info: full, loading: false, at: Date.now() };
 			record(target, "ok", { latencyMs: r.ms });
 			return { ok: true, info: { ...full }, latencyMs: r.ms, state: "ok" };
 		} catch (e) {
@@ -299,12 +376,76 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 		return { url: config.url, timeoutMs: config.timeoutMs };
 	}
 
-	async function serverInfo(url: string, perRequest: number, budget: Budget): Promise<EmbeddingInfo> {
+	async function serverInfo(url: string, perRequest: number, budget: Budget, allowLoading = false): Promise<ServerInfo> {
 		const cached = s.info[url];
-		if (cached && Date.now() - cached.at < INFO_TTL_MS) return cached.info;
-		const info = await fetchInfo(url, budget.next(perRequest));
-		s.info[url] = { info, at: Date.now() };
-		return info;
+		if (cached && Date.now() - cached.at < INFO_TTL_MS) return cached;
+		const server = await fetchInfo(url, budget.next(perRequest), allowLoading);
+		if (!server.loading) s.info[url] = { ...server, at: Date.now() };
+		return server;
+	}
+
+	function responseInfo(url: string, info: EmbeddingInfo, model: string): EmbeddingInfo {
+		if (model === info.model) return info;
+		// The server switched models since /health: keep the new name and look again next time.
+		delete s.info[url];
+		return { ...info, model };
+	}
+
+	async function queryVectors(url: string, server: ServerInfo, send: SendEmbed, texts: string[], batch: number): Promise<EmbedResult & { sent: boolean }> {
+		let { info } = server;
+		const cache = s.queryCache;
+		const prefix = queryCachePrefix(url, info);
+		const byText = new Map<string, Float32Array | undefined>();
+		let missing: string[] = [];
+		let haveVectors = false;
+		for (const text of texts) {
+			if (byText.has(text)) continue;
+			const key = prefix + text;
+			// Loading health only authorizes a request to the server's cache.
+			const v = server.loading ? undefined : cache.get(key);
+			byText.set(text, v);
+			if (v) {
+				cache.delete(key);
+				cache.set(key, v);
+				haveVectors = true;
+			} else {
+				missing.push(text);
+			}
+		}
+
+		let ms = 0;
+		let repeated = false;
+		for (let i = 0; i < missing.length;) {
+			const part = missing.slice(i, i + batch);
+			const r = await send({ kind: "query", texts: part }, part.length);
+			ms += r.ms;
+			if (r.model !== info.model) {
+				info = responseInfo(url, info, r.model);
+				if (repeated) throw new Fail("invalid", "요청을 처리하는 중 서버 모델이 다시 바뀜");
+				if (haveVectors) {
+					repeated = true;
+					haveVectors = false;
+					missing = [...byText.keys()];
+					i = 0;
+					continue;
+				}
+			}
+			for (let j = 0; j < part.length; j++) byText.set(part[j], r.vectors[j]);
+			haveVectors = true;
+			i += part.length;
+		}
+
+		if (missing.length) {
+			const finalPrefix = info === server.info ? prefix : queryCachePrefix(url, info);
+			for (let i = Math.max(0, missing.length - QUERY_CACHE_SIZE); i < missing.length; i++) {
+				const text = missing[i];
+				const key = finalPrefix + text;
+				cache.delete(key);
+				cache.set(key, byText.get(text)!.slice());
+				if (cache.size > QUERY_CACHE_SIZE) cache.delete(cache.keys().next().value!);
+			}
+		}
+		return { vectors: texts.map((text) => byText.get(text)!.slice()), info, ms, sent: missing.length > 0 };
 	}
 
 	/**
@@ -327,8 +468,8 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 
 	async function embedWith(
 		kind: "query" | "document",
-		build: (info: EmbeddingInfo) => { requests: { body: Raw; count: number }[] },
 		opts: EmbedOptions,
+		run: (url: string, server: ServerInfo, send: SendEmbed) => Promise<EmbedResult & { sent: boolean }>,
 	): Promise<EmbedResult | undefined> {
 		const use = usable(kind);
 		if (!use) return undefined;
@@ -336,23 +477,16 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 		const deadline = callerDeadline(opts.deadlineMs);
 		if (deadline === 0) return undefined;
 		const budget = new Budget(deadline ?? (kind === "query" ? use.timeoutMs : undefined));
+		const cached = s.info[use.url];
 		let phase: "health" | "embed" = "health";
 		try {
-			let info = await serverInfo(use.url, perRequest, budget);
+			const server = await serverInfo(use.url, perRequest, budget, true);
 			phase = "embed";
-			const vectors: Float32Array[] = [];
-			let ms = 0;
-			for (const req of build(info).requests) {
-				const r = await embedRequest(use.url, req.body, req.count, budget.next(perRequest));
-				if (r.model !== info.model) {
-					// The server switched models since the last /health: keep the new name and look again next time.
-					info = { ...info, model: r.model };
-					delete s.info[use.url];
-				}
-				vectors.push(...r.vectors);
-				ms += r.ms;
-			}
-			record(use.url, "ok", { latencyMs: ms });
+			if (kind === "query") budget.next(perRequest);
+			const { vectors, info, ms, sent } = await run(use.url, server, (body, count) => embedRequest(use.url, body, count, budget.next(perRequest)));
+			if (sent) record(use.url, "ok", { latencyMs: ms });
+			// Vectors from memory say nothing about the server, but a /health answer on the way does.
+			else if (s.info[use.url] !== cached) record(use.url, "ok", { latencyMs: s.last[use.url]?.latencyMs });
 			if (kind === "document") delete s.docBackoff[use.url];
 			return { vectors, info: { ...info }, ms };
 		} catch (e) {
@@ -381,7 +515,7 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 	function embedQueries(texts: string[], opts: EmbedOptions = {}): Promise<EmbedResult | undefined> {
 		if (!texts.length) return Promise.resolve(undefined);
 		const batch = batchSize(opts.batch);
-		return embedWith("query", () => ({ requests: chunks(texts, batch).map((t) => ({ body: { kind: "query", texts: t }, count: t.length })) }), opts);
+		return embedWith("query", opts, (url, server, send) => queryVectors(url, server, send, texts, batch));
 	}
 
 	/**
@@ -393,7 +527,18 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 	function embedDocuments(docs: { title: string; text: string }[], opts: EmbedOptions = {}): Promise<EmbedResult | undefined> {
 		if (!docs.length) return Promise.resolve(undefined);
 		const batch = batchSize(opts.batch);
-		return embedWith("document", () => ({ requests: chunks(docs, batch).map((d) => ({ body: { kind: "document", docs: d }, count: d.length })) }), opts);
+		return embedWith("document", opts, async (url, server, send) => {
+			let { info } = server;
+			const vectors: Float32Array[] = [];
+			let ms = 0;
+			for (const part of chunks(docs, batch)) {
+				const r = await send({ kind: "document", docs: part }, part.length);
+				info = responseInfo(url, info, r.model);
+				vectors.push(...r.vectors);
+				ms += r.ms;
+			}
+			return { vectors, info, ms, sent: true };
+		});
 	}
 
 	/**
@@ -409,7 +554,7 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 		const budget = new Budget(deadline ?? use.timeoutMs);
 		const cached = s.info[use.url];
 		try {
-			const info = await serverInfo(use.url, use.timeoutMs, budget);
+			const { info } = await serverInfo(use.url, use.timeoutMs, budget);
 			// Only an answer from the server says it is up; a cached answer leaves the status as it was.
 			if (s.info[use.url] !== cached) record(use.url, "ok", { latencyMs: s.last[use.url]?.latencyMs });
 			return { ...info };

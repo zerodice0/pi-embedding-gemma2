@@ -160,6 +160,19 @@ test("health: a server that does not answer in time times out", async () => {
 	}
 });
 
+test("health: the connection test always uses the server and does not populate the query cache", async () => {
+	const s = fakeServer();
+	try {
+		writeConfig({ mode: "on", url: s.url });
+		expect(await checkHealth(s.url)).toMatchObject({ ok: true });
+		expect(await embedQueries(["health check"])).toBeDefined();
+		expect(await checkHealth(s.url)).toMatchObject({ ok: true });
+		expect(s.log.map((r) => r.path)).toEqual(["/health", "/embed", "/embed", "/health", "/embed"]);
+	} finally {
+		s.stop();
+	}
+});
+
 // ---------------------------------------------------------------- embedding calls
 
 test("embed: queries and documents come back as float32 vectors; documents go in requests of at most 64", async () => {
@@ -181,6 +194,91 @@ test("embed: queries and documents come back as float32 vectors; documents go in
 		expect(embeddingStatusLine()).toContain("test/embed-1");
 	} finally {
 		s.stop();
+	}
+});
+
+test("embed: a repeated query returns its own vector without contacting the server or changing its status", async () => {
+	const s = fakeServer({ queryDelayMs: 10 });
+	try {
+		writeConfig({ mode: "on", url: s.url });
+		const first = (await embedQueries(["car"]))!.vectors[0];
+		expect(first).toEqual(encode("car"));
+		const status = embeddingStatus();
+		s.log.length = 0;
+		const again = (await embedQueries(["car"]))!;
+		expect(again.ms).toBe(0);
+		expect(again.vectors[0]).toEqual(first);
+		expect(again.vectors[0]).not.toBe(first);
+		first.fill(0);
+		again.vectors[0].fill(0);
+		expect((await embedQueries(["car"]))?.vectors[0]).toEqual(encode("car"));
+		expect(s.log).toEqual([]);
+		expect(embeddingStatus()).toEqual(status);
+	} finally {
+		s.stop();
+	}
+});
+
+test("embed: a partial query hit sends only distinct missing texts in batches and preserves input order", async () => {
+	const s = fakeServer();
+	try {
+		writeConfig({ mode: "on", url: s.url });
+		expect(await embedQueries(["car"])).toBeDefined();
+		s.log.length = 0;
+		const texts = ["build", "car", "build", "retry", "car"];
+		const result = (await embedQueries(texts, { batch: 1 }))!;
+		expect(result.vectors).toEqual(texts.map(encode));
+		expect(result.vectors[0]).not.toBe(result.vectors[2]);
+		expect(result.vectors[1]).not.toBe(result.vectors[4]);
+		expect(s.log).toEqual([
+			{ path: "/embed", body: { kind: "query", texts: ["build"] } },
+			{ path: "/embed", body: { kind: "query", texts: ["retry"] } },
+		]);
+	} finally {
+		s.stop();
+	}
+});
+
+test("embed: a model switch on a partial hit re-embeds every text under the new model", async () => {
+	const s = fakeServer();
+	try {
+		writeConfig({ mode: "on", url: s.url });
+		expect(await embedQueries(["car"])).toBeDefined();
+		s.opt.model = "test/embed-2";
+		s.opt.vectorPrefix = "vault ";
+		s.log.length = 0;
+		const result = (await embedQueries(["car", "build"]))!;
+		expect(result.info.model).toBe("test/embed-2");
+		expect(result.vectors).toEqual([encode("vault car"), encode("vault build")]);
+		expect(s.embedRequests().map((r) => r.body.texts)).toEqual([["build"], ["car", "build"]]);
+		expect((await embedQueries(["car"]))?.vectors[0]).toEqual(encode("vault car"));
+		expect(s.log.map((r) => r.path)).toEqual(["/embed", "/embed", "/health"]);
+	} finally {
+		s.stop();
+	}
+});
+
+test("embed: resetting a URL forgets only its queries and resetting all forgets the rest", async () => {
+	const a = fakeServer();
+	const b = fakeServer({ vectorPrefix: "vault " });
+	try {
+		writeConfig({ mode: "on", url: a.url });
+		expect((await embedQueries(["car"]))?.vectors[0]).toEqual(encode("car"));
+		writeConfig({ mode: "on", url: b.url });
+		expect((await embedQueries(["car"]))?.vectors[0]).toEqual(encode("vault car"));
+		resetEmbeddingState(a.url);
+		expect((await embedQueries(["car"]))?.vectors[0]).toEqual(encode("vault car"));
+		expect(b.embedRequests()).toHaveLength(1);
+		writeConfig({ mode: "on", url: a.url });
+		expect((await embedQueries(["car"]))?.vectors[0]).toEqual(encode("car"));
+		expect(a.embedRequests()).toHaveLength(2);
+		resetEmbeddingState();
+		writeConfig({ mode: "on", url: b.url });
+		expect((await embedQueries(["car"]))?.vectors[0]).toEqual(encode("vault car"));
+		expect(b.embedRequests()).toHaveLength(2);
+	} finally {
+		a.stop();
+		b.stop();
 	}
 });
 
@@ -270,6 +368,30 @@ test("embed: a server whose health says it is still loading is retried after the
 	}
 });
 
+test("embed: a server can serve cached queries and documents before it is ready", async () => {
+	const s = fakeServer({ loading: true, servesCached: true, cachedTexts: ["car", "a car"], retryAfterSec: 1 });
+	try {
+		writeConfig({ mode: "on", url: s.url });
+		expect((await embedQueries(["car"]))?.vectors[0]).toEqual(encode("car"));
+		expect((await embedDocuments([{ title: "a", text: "car" }]))?.vectors[0]).toEqual(encode("a car"));
+		expect(await embedQueries(["car", "build"])).toBeUndefined();
+		const st = embeddingStatus();
+		expect(st.state).toBe("loading");
+		expect(st.retryAt! - Date.now()).toBeGreaterThan(0);
+		expect(st.retryAt! - Date.now()).toBeLessThanOrEqual(1000);
+		expect(s.log.map((r) => r.path)).toEqual(["/health", "/embed", "/health", "/embed", "/health", "/embed"]);
+		expect(await embedQueries(["car"])).toBeUndefined();
+		expect(s.log).toHaveLength(6);
+		resetEmbeddingState(s.url);
+		expect(await currentServerInfo()).toBeUndefined();
+		expect(embeddingStatus().state).toBe("loading");
+		expect(await checkHealth(s.url)).toMatchObject({ ok: false, state: "loading" });
+		expect(s.log.slice(6).map((r) => r.path)).toEqual(["/health", "/health"]);
+	} finally {
+		s.stop();
+	}
+});
+
 test("embed: a server with another name or dimension is invalid and left alone", async () => {
 	const s = fakeServer({ dim: 512 });
 	try {
@@ -289,6 +411,31 @@ test("vectors: cosine and top-k", () => {
 	const top = topK([1, 0], [[0, 1], [1, 0], [1, 1], [1, 0]], 3);
 	expect(top.map((t) => t.index)).toEqual([1, 3, 2]);
 	expect(topK([1, 0], [], 3)).toEqual([]);
+});
+
+test("vectors: top-k matches a full sort on random vectors with duplicates and different lengths", () => {
+	let seed = 17;
+	const random = () => {
+		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+		return seed / 2 ** 31 - 1;
+	};
+	const vector = (n: number) => Float32Array.from({ length: n }, random);
+	const query = vector(31);
+	const vectors = Array.from({ length: 100 }, (_, i) => vector(i % 5 === 0 ? 17 : 31));
+	vectors.push(query.slice(), new Float32Array(31), vectors[2].slice(), query.slice());
+	const ranked = vectors
+		.map((v, index) => ({ index, score: cosine(query, v) }))
+		.sort((a, b) => b.score - a.score || a.index - b.index);
+	for (const k of [-1, 0, 1, 2, 7, 37, 101, vectors.length, vectors.length + 1]) {
+		expect(topK(query, vectors, k)).toEqual(ranked.slice(0, Math.max(0, k)));
+	}
+});
+
+test("vectors: top-k ranks finite scores ahead of NaN without changing their order", () => {
+	const query = [1, 0];
+	const vectors = [[0, 1], [Infinity, 0], [1, 0], [Infinity, 0], [1, 1]];
+	expect(topK(query, vectors, 2).map((m) => m.index)).toEqual([2, 4]);
+	expect(topK(query, vectors, vectors.length).map((m) => m.index)).toEqual([2, 4, 0, 1, 3]);
 });
 
 // ---------------------------------------------------------------- the one-time question
@@ -418,7 +565,7 @@ test("deadline: deadlineMs bounds a document call without holding the server aga
 		expect(Date.now() - t0).toBeLessThan(700);
 		// The caller's own deadline is not the server's fault: neither queries nor documents are paused.
 		expect(embeddingStatus()).toMatchObject({ state: "ok", retryAt: undefined, docRetryAt: undefined });
-		expect(await embedQueries(["car"])).toBeDefined();
+		expect(await embedQueries(["build"])).toBeDefined();
 		const before = s.embedRequests().length;
 		expect(await embedDocuments(DOCS, { deadlineMs: 300 })).toBeUndefined();
 		expect(s.embedRequests().length).toBe(before + 1);
@@ -440,7 +587,7 @@ test("deadline: a document timeout pauses documents for a short while, not queri
 		expect(st.docRetryAt! - Date.now()).toBeLessThanOrEqual(DOC_RETRY_MS);
 		expect(embeddingStatusLine(st)).toContain("문서 임베딩이 느려");
 		// Queries keep working; documents are not even tried until the pause is over.
-		expect((await embedQueries(["car"]))?.vectors).toHaveLength(1);
+		expect((await embedQueries(["build"]))?.vectors).toHaveLength(1);
 		const requests = s.embedRequests().length;
 		expect(await embedDocuments(DOCS, { timeoutMs: 5000 })).toBeUndefined();
 		expect(s.embedRequests().length).toBe(requests);
@@ -472,7 +619,7 @@ test("deadline: a query cut short by the caller's deadline, or with no time left
 		writeConfig({ mode: "on", url: s.url, timeoutMs: 2000 });
 		expect(await embedQueries(["car"])).toBeDefined();
 		const t0 = Date.now();
-		expect(await embedQueries(["car"], { deadlineMs: 150 })).toBeUndefined();
+		expect(await embedQueries(["build"], { deadlineMs: 150 })).toBeUndefined();
 		expect(Date.now() - t0).toBeLessThan(500);
 		expect(embeddingStatus()).toMatchObject({ state: "ok", retryAt: undefined });
 		const before = s.embedRequests().length;
@@ -481,7 +628,7 @@ test("deadline: a query cut short by the caller's deadline, or with no time left
 		// Nothing was sent and nothing was held against the server.
 		expect(s.embedRequests().length).toBe(before);
 		expect(embeddingStatus()).toMatchObject({ state: "ok", retryAt: undefined, docRetryAt: undefined });
-		expect((await embedQueries(["car"]))?.vectors).toHaveLength(1);
+		expect((await embedQueries(["vault"]))?.vectors).toHaveLength(1);
 	} finally {
 		s.stop();
 	}
@@ -513,9 +660,9 @@ test("options: a batch, timeout or deadline that is not a usable number counts a
 			const r = await embedDocuments(docs, { batch });
 			expect(r?.vectors).toHaveLength(docs.length);
 		}
-		for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, "1" as unknown as number]) {
-			expect((await embedQueries(["car"], { deadlineMs: bad }))?.vectors).toHaveLength(1);
-			expect((await embedQueries(["car"], { timeoutMs: bad }))?.vectors).toHaveLength(1);
+		for (const [i, bad] of [Number.NaN, Number.POSITIVE_INFINITY, "1" as unknown as number].entries()) {
+			expect((await embedQueries([`car ${i}`], { deadlineMs: bad }))?.vectors).toHaveLength(1);
+			expect((await embedQueries([`build ${i}`], { timeoutMs: bad }))?.vectors).toHaveLength(1);
 			expect((await embedDocuments(DOCS, { deadlineMs: bad, timeoutMs: bad }))?.vectors).toHaveLength(2);
 		}
 		expect(embeddingStatus()).toMatchObject({ state: "ok", retryAt: undefined, docRetryAt: undefined });

@@ -29,8 +29,11 @@ export interface FakeOptions {
 	dim?: number;
 	model?: string;
 	docFormat?: string | null;
-	/** /health says ready: false, and /embed answers 503. */
+	/** /health says ready: false, and /embed answers 503 for uncached texts. */
 	loading?: boolean;
+	servesCached?: boolean;
+	cachedTexts?: readonly string[];
+	vectorPrefix?: string;
 	/** Only /embed answers 503 (the model is being reloaded). */
 	embedLoading?: boolean;
 	retryAfterSec?: number;
@@ -62,16 +65,22 @@ export function fakeServer(options: FakeOptions = {}) {
 				return Response.json({
 					name: opt.name, version: "0.1.0", model: opt.model, dtype: "float32", device: "cpu", dim: opt.dim, dims: [768, 512, 256, 128],
 					query_prompt: "SearchQuery", ...(opt.docFormat === null ? {} : { doc_format: opt.docFormat }),
-					ready: !opt.loading, error: null, cache_entries: 0, uptime_sec: 1, pid: 1,
+					ready: !opt.loading, error: null, cache_entries: opt.cachedTexts?.length ?? 0, uptime_sec: 1, pid: 1,
+					...(opt.servesCached === undefined ? {} : { serves_cached: opt.servesCached }),
 				});
 			if (url.pathname === "/embed") {
-				if (opt.loading || opt.embedLoading) return Response.json({ error: "loading", retry_after_sec: opt.retryAfterSec }, { status: 503 });
-				const items: string[] = body.kind === "query" ? body.texts : body.docs.map((d: any) => `${d.title} ${d.text}`);
-				if (body.kind === "document") docTitles.push(...body.docs.map((d: any) => d.title));
+				const docs: { title: string; text: string }[] = body.kind === "document" ? body.docs : [];
+				const items: string[] = body.kind === "query" ? body.texts : docs.map((d) => `${d.title} ${d.text}`);
+				let cached = 0;
+				if (opt.cachedTexts) for (const t of items) if (opt.cachedTexts.includes(t)) cached++;
+				if (opt.embedLoading || (opt.loading && !(opt.servesCached && cached === items.length))) {
+					return Response.json({ error: "loading", retry_after_sec: opt.retryAfterSec }, { status: 503 });
+				}
+				for (const d of docs) docTitles.push(d.title);
 				return Response.json({
-					model: opt.model, dim: opt.dim, encoding: "f32-b64", cached: 0, ms: 1,
+					model: opt.model, dim: opt.dim, encoding: "f32-b64", cached, ms: 1,
 					vectors: items.map((t) => {
-						const v = opt.dim === 768 ? encode(t) : new Float32Array(opt.dim!);
+						const v = opt.dim === 768 ? encode((opt.vectorPrefix ?? "") + t) : new Float32Array(opt.dim!);
 						if (opt.nanVectors) v[0] = Number.NaN;
 						return b64(v);
 					}),

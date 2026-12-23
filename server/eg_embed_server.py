@@ -2,17 +2,17 @@
 """Small text-embedding server for EmbeddingGemma 2, shared by every pi session on a host.
 
 One process per host: started by systemd socket activation (or launchd), it accepts connections
-right away, loads the model in the background and answers 503 until the model is ready, so
-clients can fall back to lexical search instead of waiting. It exits after an idle period; the
-socket stays with the service manager, which starts it again on the next connection.
+right away and loads the model in the background. Requests that are fully cached succeed while
+the model loads; cache misses return 503 so clients can fall back to lexical search. By default
+it exits after 30 idle minutes; the service manager keeps the socket for the next connection.
 
 Endpoints
-  GET  /health                     -> server, model, dims, formats, ready flag, cache size
+  GET  /health                     -> server, model, dims, formats, ready, serves_cached, cache size
   POST /embed {"kind": "query", "texts": [...], "dim": 768}
   POST /embed {"kind": "document", "docs": [{"title": ..., "text": ...}], "dim": 768}
 Vectors are L2-normalised float32, returned base64 little-endian ("f32-b64") by default or as
-JSON lists with "encoding": "json". Document vectors are cached on disk by content hash, so a
-second host indexing the same vault does not recompute them.
+JSON lists with "encoding": "json". Query and document vectors are cached on disk by content
+hash. Embed replies report the number of inputs already in the cache.
 """
 import base64
 import hashlib
@@ -25,16 +25,16 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MODEL_ID = os.environ.get("EG_MODEL", "google/embeddinggemma-2")
 THREADS = int(os.environ.get("EG_THREADS", "4"))
-IDLE_SEC = float(os.environ.get("EG_IDLE_MIN", "15")) * 60
+IDLE_SEC = float(os.environ.get("EG_IDLE_MIN", "30")) * 60
 CACHE_DB = os.path.expanduser(os.environ.get("EG_CACHE", "~/.cache/eg-embed/cache.sqlite"))
 DTYPE = os.environ.get("EG_DTYPE", "bfloat16")
 DEVICE = os.environ.get("EG_DEVICE") or None  # None lets sentence-transformers pick (cuda, mps, cpu)
 MAX_ITEMS = 64
 MAX_BODY = 4 << 20
-DOC_BATCH = int(os.environ.get("EG_DOC_BATCH", "2"))
+DOC_BATCH = int(os.environ["EG_DOC_BATCH"]) if "EG_DOC_BATCH" in os.environ else None
 FULL_DIM = 768
 DIMS = (768, 512, 256, 128)
 QUERY_PROMPT = "SearchQuery"
@@ -76,7 +76,9 @@ class Cache:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS vec (k TEXT PRIMARY KEY, v BLOB)")
+        self.entries = self.db.execute("SELECT COUNT(*) FROM vec").fetchone()[0]
         self.lock = threading.Lock()
 
     def get(self, keys):
@@ -90,12 +92,13 @@ class Cache:
 
     def put(self, items):
         with self.lock:
-            self.db.executemany("INSERT OR REPLACE INTO vec VALUES (?, ?)", items)
+            inserted = self.db.executemany("INSERT OR IGNORE INTO vec VALUES (?, ?)", items).rowcount
             self.db.commit()
+            self.entries += inserted
 
     def count(self):
         with self.lock:
-            return self.db.execute("SELECT COUNT(*) FROM vec").fetchone()[0]
+            return self.entries
 
 
 cache = Cache(CACHE_DB)
@@ -109,13 +112,14 @@ def load_model():
         from sentence_transformers import SentenceTransformer
 
         dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[DTYPE]
-        state["model"] = SentenceTransformer(
+        model = SentenceTransformer(
             MODEL_ID,
             device=DEVICE,
             model_kwargs={"torch_dtype": dtype},
             config_kwargs={"vision_config": None, "audio_config": None},
         )
-        print(f"model ready on {state['model'].device} in {time.time() - state['started']:.1f}s", flush=True)
+        print(f"model ready on {model.device} in {time.time() - state['started']:.1f}s", flush=True)
+        state["model"] = model
     except Exception as e:  # reported by /health; the process stays up so clients get a clear error
         state["error"] = f"{type(e).__name__}: {e}"
         print("model load failed:", state["error"], file=sys.stderr, flush=True)
@@ -143,27 +147,40 @@ def shrink(v, dim):
     return v / np.linalg.norm(v, axis=1, keepdims=True)
 
 
-def embed_docs(docs):
-    import numpy as np
-
-    texts = [DOC_FORMAT.format(title=d.get("title") or "none", text=d.get("text") or "") for d in docs]
-    prefix = f"{MODEL_ID}|{DTYPE}|doc|"
+def embed(texts, query):
+    prefix = f"{MODEL_ID}|{DTYPE}|" + (f"query|{QUERY_PROMPT}|" if query else "doc|")
     keys = [hashlib.sha256((prefix + t).encode()).hexdigest() for t in texts]
-    found = cache.get(list(set(keys)))
-    todo = [i for i, k in enumerate(keys) if k not in found]
-    for s in range(0, len(todo), DOC_BATCH):
-        idx = todo[s : s + DOC_BATCH]
-        vecs = encode([texts[i] for i in idx], query=False)
-        rows = [(keys[i], vecs[j].tobytes()) for j, i in enumerate(idx)]
-        cache.put(rows)
-        found.update(rows)
-    out = np.stack([np.frombuffer(found[k], dtype=np.float32) for k in keys])
-    return out, len(keys) - len(todo)
+    unique = dict(zip(keys, texts))
+    found = cache.get(list(unique))
+    hits = sum(k in found for k in keys)
+    if hits != len(keys):
+        model = state["model"]
+        if model is None:
+            return None
+
+        missing = [(k, t) for k, t in unique.items() if k not in found]
+        if query:
+            batch_size = len(missing)
+        else:
+            missing.sort(key=lambda item: len(item[1]))
+            batch_size = DOC_BATCH
+            if batch_size is None:
+                batch_size = 1 if str(model.device).split(":", 1)[0] == "cpu" else 2
+        for start in range(0, len(missing), batch_size):
+            batch = missing[start : start + batch_size]
+            vecs = encode([t for _, t in batch], query=query)
+            rows = [(k, v.tobytes()) for (k, _), v in zip(batch, vecs)]
+            cache.put(rows)
+            found.update(rows)
+
+    return [found[k] for k in keys], hits
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = f"eg-embed/{VERSION}"
+    disable_nagle_algorithm = True
+    wbufsize = -1  # headers and body leave together; handle_one_request flushes
 
     def log_message(self, fmt, *args):
         pass
@@ -203,6 +220,7 @@ class Handler(BaseHTTPRequestHandler):
                 "query_prompt": QUERY_PROMPT,
                 "doc_format": DOC_FORMAT,
                 "ready": state["model"] is not None,
+                "serves_cached": True,
                 "error": state["error"],
                 "cache_entries": cache.count(),
                 "uptime_sec": round(time.time() - state["started"], 1),
@@ -220,31 +238,45 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(n))
         except ValueError:
             return self.reply(400, {"error": "invalid JSON"})
-        if state["error"]:
-            return self.reply(500, {"error": state["error"]})
-        if state["model"] is None:
-            return self.reply(503, {"error": "loading", "retry_after_sec": 5})
-        kind, dim = req.get("kind"), int(req.get("dim") or FULL_DIM)
+        if not isinstance(req, dict):
+            return self.reply(400, {"error": "body must be a JSON object"})
+        try:
+            dim = int(req.get("dim") or FULL_DIM)
+        except (TypeError, ValueError, OverflowError):
+            dim = None
         if dim not in DIMS:
             return self.reply(400, {"error": f"dim must be one of {list(DIMS)}"})
         t0 = time.time()
+        kind = req.get("kind")
         if kind == "query":
             texts = req.get("texts")
             if not isinstance(texts, list) or not texts or len(texts) > MAX_ITEMS or not all(isinstance(t, str) for t in texts):
                 return self.reply(400, {"error": f"texts must be 1..{MAX_ITEMS} strings"})
-            vecs, cached = encode(texts, query=True), 0
         elif kind == "document":
             docs = req.get("docs")
             if not isinstance(docs, list) or not docs or len(docs) > MAX_ITEMS or not all(isinstance(d, dict) for d in docs):
                 return self.reply(400, {"error": f"docs must be 1..{MAX_ITEMS} objects with title and text"})
-            vecs, cached = embed_docs(docs)
+            texts = [DOC_FORMAT.format(title=d.get("title") or "none", text=d.get("text") or "") for d in docs]
         else:
             return self.reply(400, {"error": 'kind must be "query" or "document"'})
-        vecs = shrink(vecs, dim)
-        if req.get("encoding") == "json":
+        if state["error"]:
+            return self.reply(500, {"error": state["error"]})
+        result = embed(texts, query=kind == "query")
+        if state["error"]:
+            return self.reply(500, {"error": state["error"]})
+        if result is None:
+            return self.reply(503, {"error": "loading", "retry_after_sec": 5})
+        blobs, cached = result
+        as_json = req.get("encoding") == "json"
+        if dim != FULL_DIM or as_json:
+            import numpy as np  # not needed for stored bytes; importing it is slow while the model loads
+
+            vecs = shrink(np.stack([np.frombuffer(b, dtype="<f4") for b in blobs]), dim)
+            blobs = [v.tobytes() for v in vecs]
+        if as_json:
             data = [[round(float(x), 6) for x in v] for v in vecs]
         else:
-            data = [base64.b64encode(v.astype("<f4").tobytes()).decode() for v in vecs]
+            data = [base64.b64encode(b).decode() for b in blobs]
         self.reply(200, {"model": MODEL_ID, "dim": dim, "encoding": req.get("encoding") or "f32-b64", "vectors": data, "cached": cached, "ms": round((time.time() - t0) * 1000, 1)})
 
 

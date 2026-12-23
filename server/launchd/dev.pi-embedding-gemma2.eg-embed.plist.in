@@ -7,7 +7,7 @@
 		<key>EG_DTYPE</key>
 		<string>bfloat16</string>
 		<key>EG_IDLE_MIN</key>
-		<string>15</string>
+		<string>30</string>
 		<key>EG_MODEL</key>
 		<string>@MODEL@</string>
 		<key>EG_LAUNCHD_SOCKET</key>
