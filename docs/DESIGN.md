@@ -4,7 +4,7 @@
 
 The provider talks to a small HTTP server in `server/`. The server maps queries and documents to vectors, and extensions can rank their own results by cosine similarity using `cosine` or `topK`. The provider does not own the search corpus or combine keyword and semantic scores. Consumers can fall back to keyword search and report why semantic search was unavailable.
 
-- `index.ts` attaches the provider to pi with the `embedding:connect` handler, session lifecycle and `/embedding` command.
+- `index.ts` attaches the provider to pi or omp with the `embedding:connect` handler, session lifecycle and `/embedding` command.
 - `api.ts` builds the versioned API. `createEmbeddingApi({ agentDir })` can be used without pi. Only the extension entry point imports the pi runtime to obtain its agent directory.
 - `config.ts` reads and updates the existing settings format, with the shared `lockfile.ts` implementation.
 - `client.ts` handles HTTP, server metadata, deadlines, backoff and vector math. The last outcome, metadata and retry timestamps are per client instance and keyed by server URL. They are not shared with any older bundled client.
@@ -15,6 +15,14 @@ The provider talks to a small HTTP server in `server/`. The server maps queries 
 [`link/embedding-link.ts`](../link/embedding-link.ts) is the canonical version 1 contract. pi's event bus dispatches synchronously, even though pi wraps each handler in an async function. The provider's handler is not async; it calls `reply` for `want === 1` before control returns to `emit`. Consumers take the first compatible reply and reconnect for each search so they always use the active extension instance.
 
 `session_start` stores the UI context, if present, and `session_shutdown` drops it. The first `embedQueries` call checks for a usable UI, mode on, valid settings, no saved address and no unexpired snooze. It opens the question without awaiting the answer, and returns `undefined` for that query. A process-lifetime flag prevents a second question, even if the extension reloads. Skipping or dismissing leaves settings untouched; snoozing stores the current time plus 24 hours. Team member processes never prompt but still provide the same API.
+
+## Running in omp
+
+omp loads the same `index.ts`, declared under `omp.extensions` in `package.json`. Its loader maps `@earendil-works/pi-coding-agent` to omp's own modules, so `getAgentDir()` returns omp's agent directory and honors its profiles. Settings are therefore separate from pi's; the extension does not fall back to `~/.pi/agent`, because a write from omp would then change pi's settings. The peer dependencies are optional so that omp's package install does not download the pi runtime.
+
+pi team members are separate processes marked with `PI_SUBAGENT_CHILD=1`. omp subagents run in the main process, each with its own event bus and extension instance, so that variable is not set. omp starts them with `hasUI: false`, even when the main session runs in the TUI, and the usual UI check covers them. A subagent's search therefore neither prompts nor uses up the process-lifetime flag, and the main session can still ask.
+
+omp cuts the first line of a dialog title to the dialog's width and wraps the following lines. Long titles in `screens.ts` therefore put a short question first and the details after a line break.
 
 ## Settings and transition compatibility
 

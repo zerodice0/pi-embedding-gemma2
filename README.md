@@ -1,14 +1,24 @@
 # pi-embedding-gemma2
 
-pi-embedding-gemma2 gives other pi extensions access to a shared embedding server for semantic search. It connects to the server over HTTP and offers query and document vectors to consumers over pi's event bus. The server is optional: consumers can use keyword search when embeddings are unavailable.
+pi-embedding-gemma2 gives other [pi](https://github.com/earendil-works/pi) and [omp](https://github.com/can1357/oh-my-pi) extensions access to a shared embedding server for semantic search. It connects to the server over HTTP and offers query and document vectors to consumers over the host's extension event bus. The server is optional: consumers can use keyword search when embeddings are unavailable.
 
 ## Install the extension
+
+In pi:
 
 ```sh
 pi install git:github.com/zerodice0/pi-embedding-gemma2
 ```
 
-Restart pi after installation. Install this extension before updating any consumer that switches from a bundled client to the event API.
+In omp:
+
+```sh
+omp plugin install github:zerodice0/pi-embedding-gemma2
+```
+
+To use a local checkout in omp, run `omp plugin link /path/to/pi-embedding-gemma2`.
+
+Restart pi or omp after installation. pi and omp keep separate extensions and settings, so install the extension in each one you use. Install it before updating any consumer that switches from a bundled client to the event API.
 
 ## Install the server
 
@@ -41,7 +51,12 @@ An existing `dev.pi-autolearn.eg-embed` LaunchAgent can keep serving the same pr
 
 ## Client settings
 
-The settings file is `~/.pi/agent/embedding.json`, or `embedding.json` under `PI_CODING_AGENT_DIR` if set. Older bundled clients can read and write the same file without a migration.
+The settings file is `embedding.json` in the host's agent directory:
+
+- pi: `~/.pi/agent/embedding.json`
+- omp: `~/.omp/agent/embedding.json`, or `~/.omp/profiles/<name>/agent/embedding.json` with a named profile
+
+`PI_CODING_AGENT_DIR` changes the directory in pi and in omp's default profile. `/embedding status` shows the path in use. pi and omp do not share settings. To use the same server in both, run `/embedding setup` in each or copy the file. Older bundled clients can read and write the same file without a migration.
 
 ```json
 { "mode": "on", "url": "http://server.example:18765", "timeoutMs": 2000, "snoozeUntil": 1796000000000 }
@@ -52,7 +67,7 @@ The settings file is `~/.pi/agent/embedding.json`, or `embedding.json` under `PI
 - `timeoutMs`: Request timeout. The default is 2000 ms; it is also the default total deadline for a query call.
 - `snoozeUntil`: Optional Unix timestamp in milliseconds. The first-use question is suppressed until then.
 
-Invalid settings are treated as off and reported in status. Writes preserve unknown keys. In a session with UI, the extension checks whether to ask for a server address on the first query embedding call, not when the session starts. If enabled with no address and no active snooze, it asks at most once per process. Choose to enter an address (with a connection test), disable embeddings, skip, or snooze for a day. The search that opens the question falls back immediately; saving an address enables later searches. Team member processes (`PI_SUBAGENT_CHILD=1`) receive the API without the prompt.
+Invalid settings are treated as off and reported in status. Writes preserve unknown keys. In a session with UI, the extension checks whether to ask for a server address on the first query embedding call, not when the session starts. If enabled with no address and no active snooze, it asks at most once per process. Choose to enter an address (with a connection test), disable embeddings, skip, or snooze for a day. The search that opens the question falls back immediately; saving an address enables later searches. pi team member processes (`PI_SUBAGENT_CHILD=1`) and omp subagents receive the API without the prompt.
 
 ## Commands
 
@@ -75,6 +90,8 @@ async function embedSearch(pi: ExtensionAPI, query: string) {
 }
 ```
 
+The same code works in omp, which resolves the `@earendil-works/pi-coding-agent` import to its own copy. Each omp subagent has its own event bus and its own copy of the extensions, so call `connectEmbedding` with the `pi` object your extension factory received in that session.
+
 The event is `embedding:connect`. The consumer emits `{ want: 1, reply }`. A compatible provider calls `reply(api)` synchronously, before yielding or returning from its event handler. If no compatible provider replies during `emit`, the result is `undefined`; use keyword search. If there are multiple replies, the first compatible one wins. `version` is the contract major, and `provider` is the provider package version for diagnostics.
 
 The API does not throw or reject. `embedQueries` and `embedDocuments` return `undefined` if embeddings are off, unconfigured, invalid, backing off, or a request fails or times out. Use `status()` or `statusLine()` for the cause. `probe()` checks the server unless it is backing off. Each result has its own shallow copy of `info`; use `model`, `dim` and `docFormat` to decide whether cached vectors still match.
@@ -83,9 +100,9 @@ To key a vector cache before the first search, call `serverInfo()` instead of em
 
 Options that are not usable numbers count as not given: a `batch` or `timeoutMs` that is not a positive finite number, or a `deadlineMs` that is not finite. A `deadlineMs` of zero or less returns `undefined` at once without sending anything.
 
-## Use outside pi
+## Use outside pi and omp
 
-Import `api.ts` from a checkout or installed copy in a TypeScript-capable runtime. No pi runtime or event bus is required. Pass the agent directory explicitly (a path or a callback returning it).
+Import `api.ts` from a checkout or installed copy in a TypeScript-capable runtime. No pi or omp runtime or event bus is required. Pass the agent directory explicitly (a path or a callback returning it).
 
 ```ts
 import { createEmbeddingApi } from "./pi-embedding-gemma2/api.ts";
@@ -102,6 +119,9 @@ npm ci
 npm run typecheck
 bun test
 pi -ne -e ./index.ts
+omp --no-extensions -e .
 ```
+
+`bun test` also loads the extension in omp when `omp` is on `PATH`, and skips that test otherwise.
 
 See [the design notes](docs/DESIGN.md) for time budgets, the link contract and transition compatibility.

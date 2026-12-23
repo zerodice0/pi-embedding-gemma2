@@ -1,7 +1,7 @@
 import { TEST_MIN_TIMEOUT_MS, type createEmbeddingClient } from "./client.ts";
 import { loadEmbeddingConfig, normalizeServerUrl, updateEmbeddingConfig } from "./config.ts";
 
-/** The part of pi's UI the screens use. */
+/** The part of the pi and omp UI the screens use. omp cuts the first line of a title to the dialog's width and wraps the rest. */
 export interface EmbeddingUI {
 	select(title: string, options: string[]): Promise<string | undefined>;
 	input(title: string, placeholder?: string): Promise<string | undefined>;
@@ -35,7 +35,7 @@ export function createEmbeddingScreens(agentDir: () => string, client: ReturnTyp
 			let result: "saved" | "off" = "saved";
 			if (!r.ok) {
 				const options = ["그래도 저장", onFail === "off" ? "사용 안 함으로 저장" : "저장하지 않음", "주소 다시 입력"];
-				const pick = await ui.select(`${url}에 연결하지 못했습니다: ${r.error}`, options);
+				const pick = await ui.select(`${url}에 연결하지 못했습니다\n${r.error}`, options);
 				if (pick === undefined) return "cancel";
 				if (pick === options[2]) {
 					warn = ` — ${r.error}`;
@@ -110,7 +110,7 @@ export function createEmbeddingScreens(agentDir: () => string, client: ReturnTyp
 			const options = ["서버 주소 입력", "사용 안 함", "이번 세션은 건너뛰기", "하루 동안 묻지 않기"];
 			for (;;) {
 				const pick = await ui.select(
-					"의미 검색용 임베딩 서버를 쓰시겠습니까? 서버가 있으면 검색이 단어 일치 대신 의미 유사도로 순위를 매깁니다. 서버가 없거나 답하지 않으면 단어 검색을 씁니다.",
+					"의미 검색용 임베딩 서버를 쓰시겠습니까?\n서버가 있으면 검색이 단어 일치 대신 의미 유사도로 순위를 매깁니다. 서버가 없거나 답하지 않으면 단어 검색을 씁니다.",
 					options,
 				);
 				// Dismissing or skipping the dialog does not write anything to disk.
