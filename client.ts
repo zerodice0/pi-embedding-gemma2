@@ -7,8 +7,9 @@ const isObj = (v: unknown): v is Raw => typeof v === "object" && v !== null && !
 export const EMBEDDING_DIM = 768;
 /** Documents per request; the server accepts at most this many. */
 export const MAX_BATCH = 64;
-/** How long the server is left alone after a connection failure, a query timeout or an unusable answer. */
+/** How long the server is left alone after a connection failure, an unknown server timing out or an unusable answer. */
 export const UNREACHABLE_BACKOFF_MS = 5 * 60 * 1000;
+const SLOW_BACKOFF_MS = 5 * 1000;
 /** How long document embedding (only) is paused after a document request timed out. */
 export const DOC_RETRY_MS = 30 * 1000;
 const DEFAULT_RETRY_SEC = 5;
@@ -23,13 +24,15 @@ export const TEST_MIN_TIMEOUT_MS = 5000;
 
 type Failure = "loading" | "unreachable" | "invalid";
 type ServerInfo = { info: EmbeddingInfo; loading: boolean };
+type ClientStatus = EmbeddingStatus & { slow?: boolean };
 interface ClientState {
 	/** Per server address: the last outcome, and the time before which the server is not tried. */
 	last: Record<string, { state: "ok" | Failure; error?: string; latencyMs?: number }>;
-	backoff: Record<string, { until: number }>;
+	backoff: Record<string, { until: number; slowMs?: number }>;
 	/** Per server address: document embedding is paused until then after a document timeout (queries are not). */
 	docBackoff: Record<string, { until: number; error: string }>;
-	info: Record<string, ServerInfo & { at: number }>;
+	/** Known metadata remains available even when it needs a refresh before reuse. */
+	info: Record<string, ServerInfo & { at?: number }>;
 	queryCache: Map<string, Float32Array>;
 }
 
@@ -39,8 +42,8 @@ function queryCachePrefix(url: string, info?: EmbeddingInfo): string {
 }
 
 /** One line for a status display. */
-export function embeddingStatusLine(st: EmbeddingStatus): string {
-	const wait = st.retryAt ? Math.max(1, Math.ceil((st.retryAt - Date.now()) / 1000)) : 0;
+export function embeddingStatusLine(st: ClientStatus): string {
+	const wait = st.retryAt ? Math.max(0, Math.ceil((st.retryAt - Date.now()) / 1000)) : 0;
 	const later = !wait ? "" : wait >= 90 ? ` (${Math.round(wait / 60)}분 뒤 다시 시도)` : ` (${wait}초 뒤 다시 시도)`;
 	switch (st.state) {
 		case "off":
@@ -56,7 +59,7 @@ export function embeddingStatusLine(st: EmbeddingStatus): string {
 		case "loading":
 			return `서버가 모델을 읽는 중${later}`;
 		case "unreachable":
-			return `연결할 수 없음: ${st.error ?? "알 수 없는 오류"}${later}`;
+			return `${st.slow ? "서버 응답 지연" : "연결할 수 없음"}: ${st.error ?? "알 수 없는 오류"}${later}`;
 		case "invalid":
 			return `사용할 수 없음: ${st.error ?? "알 수 없는 오류"}${later}`;
 	}
@@ -311,14 +314,26 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 		}
 	}
 
-	function record(url: string, state: "ok" | Failure, o: { error?: string; latencyMs?: number; retrySec?: number } = {}): void {
+	function record(url: string, state: "ok" | Failure, o: { error?: string; latencyMs?: number; retrySec?: number; timeout?: boolean } = {}): void {
 		s.last[url] = { state, error: o.error, latencyMs: o.latencyMs };
-		if (state === "ok") delete s.backoff[url];
-		else s.backoff[url] = { until: Date.now() + (state === "loading" ? (o.retrySec ?? DEFAULT_RETRY_SEC) * 1000 : UNREACHABLE_BACKOFF_MS) };
+		if (state === "ok") {
+			delete s.backoff[url];
+			return;
+		}
+		const previous = s.backoff[url]?.slowMs;
+		const slowMs = o.timeout && s.info[url]
+			? Math.min(previous === undefined ? SLOW_BACKOFF_MS : previous * 2, UNREACHABLE_BACKOFF_MS)
+			: undefined;
+		const delay = state === "loading" ? (o.retrySec ?? DEFAULT_RETRY_SEC) * 1000 : slowMs ?? UNREACHABLE_BACKOFF_MS;
+		s.backoff[url] = { until: Date.now() + delay, slowMs };
+	}
+
+	function recordFailure(url: string, f: Fail): void {
+		record(url, f.state, { error: f.message, retrySec: f.retrySec, timeout: f.timeout });
 	}
 
 	/** The state of the embedding server as this process last saw it. Reads the settings file, so it is cheap but not free. */
-	function embeddingStatus(): EmbeddingStatus {
+	function embeddingStatus(): ClientStatus {
 		const { config, invalid } = loadEmbeddingConfig(agentDir);
 		if (invalid) return { state: "invalid", error: invalid };
 		if (config.mode === "off") return { state: "off" };
@@ -327,13 +342,14 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 		const cached = s.info[config.url]?.info;
 		const info = cached && { ...cached };
 		if (!last) return { state: "unchecked", url: config.url, info };
-		const until = s.backoff[config.url]?.until;
+		const wait = s.backoff[config.url];
 		const docUntil = s.docBackoff[config.url]?.until;
 		return {
 			state: last.state,
 			error: last.error,
 			latencyMs: last.latencyMs,
-			retryAt: until && until > Date.now() ? until : undefined,
+			retryAt: wait && wait.until > Date.now() ? wait.until : undefined,
+			slow: wait?.slowMs === undefined ? undefined : true,
 			docRetryAt: docUntil && docUntil > Date.now() ? docUntil : undefined,
 			info,
 			url: config.url,
@@ -351,7 +367,9 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 		// One deadline for /health and the test query together.
 		const budget = new Budget(timeoutMs);
 		try {
-			const { info } = await fetchInfo(target, budget.next(timeoutMs));
+			const server = await fetchInfo(target, budget.next(timeoutMs));
+			s.info[target] = { ...server, at: Date.now() };
+			const { info } = server;
 			const r = await embedRequest(target, { kind: "query", texts: ["health check"] }, 1, budget.next(timeoutMs));
 			const full = { ...info, model: r.model !== "unknown" ? r.model : info.model };
 			s.info[target] = { info: full, loading: false, at: Date.now() };
@@ -359,7 +377,7 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 			return { ok: true, info: { ...full }, latencyMs: r.ms, state: "ok" };
 		} catch (e) {
 			const f = e instanceof Fail ? e : new Fail("unreachable", String((e as any)?.message ?? e));
-			record(target, f.state, { error: f.message, retrySec: f.retrySec });
+			recordFailure(target, f);
 			return { ok: false, error: f.message, state: f.state };
 		}
 	}
@@ -378,17 +396,19 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 
 	async function serverInfo(url: string, perRequest: number, budget: Budget, allowLoading = false): Promise<ServerInfo> {
 		const cached = s.info[url];
-		if (cached && Date.now() - cached.at < INFO_TTL_MS) return cached;
+		if (cached?.at !== undefined && Date.now() - cached.at < INFO_TTL_MS) return cached;
 		const server = await fetchInfo(url, budget.next(perRequest), allowLoading);
-		if (!server.loading) s.info[url] = { ...server, at: Date.now() };
+		s.info[url] = { ...server, at: server.loading ? undefined : Date.now() };
 		return server;
 	}
 
 	function responseInfo(url: string, info: EmbeddingInfo, model: string): EmbeddingInfo {
 		if (model === info.model) return info;
-		// The server switched models since /health: keep the new name and look again next time.
-		delete s.info[url];
-		return { ...info, model };
+		// The server switched models since /health: keep the new name and refresh metadata before reusing it.
+		const updated = { ...info, model };
+		const cached = s.info[url];
+		if (cached) s.info[url] = { ...cached, info: updated, at: undefined };
+		return updated;
 	}
 
 	async function queryVectors(url: string, server: ServerInfo, send: SendEmbed, texts: string[], batch: number): Promise<EmbedResult & { sent: boolean }> {
@@ -502,15 +522,15 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 					return undefined;
 				}
 			}
-			record(use.url, f.state, { error: f.message, retrySec: f.retrySec });
+			recordFailure(use.url, f);
 			return undefined;
 		}
 	}
 
 	/**
 	 * Embed search queries within one deadline (`opts.deadlineMs`, default the settings' `timeoutMs`).
-	 * Returns undefined, never throws, when the server cannot be used or does not answer in time; a
-	 * timeout or connection failure then pauses all embedding for `UNREACHABLE_BACKOFF_MS`.
+	 * Returns undefined, never throws, when the server cannot be used or does not answer in time.
+	 * For a known server, timeouts start with a short pause; connection failures use the full backoff.
 	 */
 	function embedQueries(texts: string[], opts: EmbedOptions = {}): Promise<EmbedResult | undefined> {
 		if (!texts.length) return Promise.resolve(undefined);
@@ -561,7 +581,7 @@ export function createEmbeddingClient(agentDir: string | (() => string)) {
 		} catch (e) {
 			const f = e instanceof Fail ? e : new Fail("unreachable", String((e as any)?.message ?? e));
 			if (cutByCaller(f, deadline, use.timeoutMs)) return undefined;
-			record(use.url, f.state, { error: f.message, retrySec: f.retrySec });
+			recordFailure(use.url, f);
 			return undefined;
 		}
 	}

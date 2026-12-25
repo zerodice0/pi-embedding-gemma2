@@ -23,6 +23,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 VERSION = "0.2.0"
@@ -35,6 +36,7 @@ DEVICE = os.environ.get("EG_DEVICE") or None  # None lets sentence-transformers 
 MAX_ITEMS = 64
 MAX_BODY = 4 << 20
 DOC_BATCH = int(os.environ["EG_DOC_BATCH"]) if "EG_DOC_BATCH" in os.environ else None
+QUERY_BATCH = 4
 FULL_DIM = 768
 DIMS = (768, 512, 256, 128)
 QUERY_PROMPT = "SearchQuery"
@@ -45,27 +47,57 @@ state_lock = threading.Lock()
 
 
 class PriorityLock:
-    """One encode at a time; waiting queries go before waiting document batches."""
+    """Serialize model compute, prioritizing interactive queries over bulk queries and documents."""
+
+    INTERACTIVE, BULK_QUERY, DOCUMENT = range(3)
 
     def __init__(self):
         self.cv = threading.Condition()
-        self.busy = False
-        self.queries_waiting = 0
+        self.holder = None
+        self.paused = False  # a batch stepped aside; it resumes before any other batch starts
+        self.waiting = [0, 0, 0]
 
-    def acquire(self, query):
+    @contextmanager
+    def hold(self, priority):
+        ticket = (priority,)
         with self.cv:
-            if query:
-                self.queries_waiting += 1
-            while self.busy or (not query and self.queries_waiting):
-                self.cv.wait()
-            if query:
-                self.queries_waiting -= 1
-            self.busy = True
+            self.waiting[priority] += 1
+            try:
+                while (
+                    self.holder is not None
+                    or (priority > self.INTERACTIVE and (self.paused or self.waiting[self.INTERACTIVE]))
+                    or (priority > self.BULK_QUERY and self.waiting[self.BULK_QUERY])
+                ):
+                    self.cv.wait()
+                self.holder = ticket
+            finally:
+                self.waiting[priority] -= 1
+                if self.holder is not ticket:
+                    self.cv.notify_all()
+        try:
+            yield
+        finally:
+            with self.cv:
+                if self.holder is ticket:
+                    self.holder = None
+                    self.cv.notify_all()
 
-    def release(self):
+    def yield_to_interactive(self):
+        """A running batch lets queued interactive queries run before resuming."""
         with self.cv:
-            self.busy = False
-            self.cv.notify_all()
+            ticket = self.holder
+            if ticket[0] == self.INTERACTIVE or not self.waiting[self.INTERACTIVE]:
+                return
+            self.holder, self.paused = None, True
+            try:
+                self.cv.notify_all()
+                while self.holder is not None or self.waiting[self.INTERACTIVE]:
+                    self.cv.wait()
+                self.holder = ticket
+            finally:
+                self.paused = False
+                if self.holder is not ticket:
+                    self.cv.notify_all()
 
 
 encode_lock = PriorityLock()
@@ -118,6 +150,7 @@ def load_model():
             model_kwargs={"torch_dtype": dtype},
             config_kwargs={"vision_config": None, "audio_config": None},
         )
+        enable_cpu_layer_yield(model)
         print(f"model ready on {model.device} in {time.time() - state['started']:.1f}s", flush=True)
         state["model"] = model
     except Exception as e:  # reported by /health; the process stays up so clients get a clear error
@@ -125,16 +158,32 @@ def load_model():
         print("model load failed:", state["error"], file=sys.stderr, flush=True)
 
 
-def encode(texts, query):
+def enable_cpu_layer_yield(model):
+    if model.device.type != "cpu":
+        return
+    backbone = getattr(model[0], "model", None)
+    if getattr(getattr(backbone, "config", None), "model_type", None) != "embedding_gemma2":
+        return
+    text_model = backbone.language_model
+    if any(kind != "default" for kind in text_model.rotary_emb.rope_type.values()):
+        return
+
+    # EmbeddingGemma 2 with static RoPE keeps the hidden states, masks and positions local to
+    # each forward, with no KV cache. Only this audited CPU encoder may suspend a forward.
+    def yield_between_layers(module, args):
+        encode_lock.yield_to_interactive()
+
+    for layer in text_model.layers:
+        layer.register_forward_pre_hook(yield_between_layers)
+
+
+def encode(texts, *, priority):
     import numpy as np
 
     model = state["model"]
-    encode_lock.acquire(query)
-    try:
-        kw = {"prompt_name": QUERY_PROMPT} if query else {}
+    with encode_lock.hold(priority):
+        kw = {"prompt_name": QUERY_PROMPT} if priority != PriorityLock.DOCUMENT else {}
         x = model.encode(texts, batch_size=len(texts), normalize_embeddings=True, show_progress_bar=False, **kw)
-    finally:
-        encode_lock.release()
     return np.asarray(x, dtype=np.float32)
 
 
@@ -160,15 +209,17 @@ def embed(texts, query):
 
         missing = [(k, t) for k, t in unique.items() if k not in found]
         if query:
-            batch_size = len(missing)
+            priority = PriorityLock.INTERACTIVE if len(missing) == 1 else PriorityLock.BULK_QUERY
+            batch_size = QUERY_BATCH
         else:
+            priority = PriorityLock.DOCUMENT
             missing.sort(key=lambda item: len(item[1]))
             batch_size = DOC_BATCH
             if batch_size is None:
                 batch_size = 1 if str(model.device).split(":", 1)[0] == "cpu" else 2
         for start in range(0, len(missing), batch_size):
             batch = missing[start : start + batch_size]
-            vecs = encode([t for _, t in batch], query=query)
+            vecs = encode([t for _, t in batch], priority=priority)
             rows = [(k, v.tobytes()) for (k, _), v in zip(batch, vecs)]
             cache.put(rows)
             found.update(rows)
@@ -187,11 +238,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def handle_one_request(self):
         with state_lock:

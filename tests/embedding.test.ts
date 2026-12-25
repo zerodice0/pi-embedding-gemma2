@@ -1,6 +1,6 @@
 // The embedding client: settings file, health check, embedding calls with their fallbacks,
 // the one-time question and the settings screen.
-import { test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
+import { test, expect, beforeAll, afterAll, beforeEach, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createEmbeddingClient, cosine, DOC_RETRY_MS, topK, UNREACHABLE_BACKOFF_MS } from "../client.ts";
@@ -321,16 +321,51 @@ test("embed: a failure returns undefined, is remembered, and the server is left 
 	}
 });
 
-test("embed: a timeout is a failure with the same backoff", async () => {
+test("embed: a timeout before receiving metadata keeps the five-minute backoff", async () => {
 	const s = fakeServer({ delayMs: 400 });
 	try {
 		writeConfig({ mode: "on", url: s.url, timeoutMs: 100 });
 		expect(await embedQueries(["a"])).toBeUndefined();
-		expect(embeddingStatus()).toMatchObject({ state: "unreachable" });
+		const st = embeddingStatus();
+		expect(st.state).toBe("unreachable");
+		expect(st.retryAt! - Date.now()).toBeGreaterThan(UNREACHABLE_BACKOFF_MS - 1000);
 		const calls = s.log.length;
 		expect(await embedQueries(["a"])).toBeUndefined();
 		expect(s.log).toHaveLength(calls);
 	} finally {
+		s.stop();
+	}
+});
+
+test("embed: a known server's timeout backoff grows to five minutes and resets on success", async () => {
+	const s = fakeServer();
+	let now = Date.now();
+	const clock = spyOn(Date, "now").mockImplementation(() => now);
+	try {
+		writeConfig({ mode: "on", url: s.url, timeoutMs: 100 });
+		expect(await currentServerInfo()).toBeDefined();
+		s.opt.queryDelayMs = 400;
+		for (const seconds of [5, 10, 20, 40, 80, 160, 300, 300]) {
+			const before = s.embedRequests().length;
+			expect(await embedQueries(["slow"])).toBeUndefined();
+			const st = embeddingStatus();
+			expect(st.state).toBe("unreachable");
+			expect(st.retryAt).toBe(now + seconds * 1000);
+			expect(embeddingStatusLine(st)).toContain("서버 응답 지연");
+			expect(await embedQueries(["still paused"])).toBeUndefined();
+			expect(s.embedRequests()).toHaveLength(before + 1);
+			now = st.retryAt!;
+			expect(embeddingStatus().retryAt).toBeUndefined();
+			expect(embeddingStatusLine(st)).not.toContain("뒤 다시 시도");
+		}
+		s.opt.queryDelayMs = 0;
+		expect(await embedQueries(["recovered"])).toBeDefined();
+		expect(embeddingStatus()).toMatchObject({ state: "ok", retryAt: undefined });
+		s.opt.queryDelayMs = 400;
+		expect(await embedQueries(["new timeout"])).toBeUndefined();
+		expect(embeddingStatus().retryAt).toBe(now + 5000);
+	} finally {
+		clock.mockRestore();
 		s.stop();
 	}
 });
@@ -548,8 +583,11 @@ test("deadline: /health and /embed of one query call share timeoutMs", async () 
 		expect(await embedQueries(["car"])).toBeUndefined();
 		// Each answer alone fits in 600 ms; together they do not, and the call ends at the deadline.
 		expect(Date.now() - t0).toBeLessThan(900);
-		expect(embeddingStatus()).toMatchObject({ state: "unreachable" });
-		expect(embeddingStatus().retryAt! - Date.now()).toBeGreaterThan(UNREACHABLE_BACKOFF_MS - 5000);
+		const st = embeddingStatus();
+		expect(st.state).toBe("unreachable");
+		expect(embeddingStatusLine(st)).toContain("서버 응답 지연");
+		expect(st.retryAt! - Date.now()).toBeGreaterThan(4000);
+		expect(st.retryAt! - Date.now()).toBeLessThanOrEqual(5000);
 	} finally {
 		s.stop();
 	}
@@ -601,7 +639,7 @@ test("deadline: a document timeout pauses documents for a short while, not queri
 	}
 });
 
-test("deadline: a refused connection and a query timeout still pause everything for the long backoff", async () => {
+test("deadline: a refused document connection still pauses everything for the long backoff", async () => {
 	const s = fakeServer();
 	const url = s.url;
 	s.stop();
@@ -644,7 +682,8 @@ test("deadline: a caller deadline as long as timeoutMs still counts a hung serve
 			expect(await embedQueries(["car"], { deadlineMs: 1000 })).toBeUndefined();
 			const st = embeddingStatus();
 			expect(st.state).toBe("unreachable");
-			expect(st.retryAt! - Date.now()).toBeGreaterThan(UNREACHABLE_BACKOFF_MS - 5000);
+			expect(st.retryAt! - Date.now()).toBeGreaterThan(4000);
+			expect(st.retryAt! - Date.now()).toBeLessThanOrEqual(5000);
 		} finally {
 			s.stop();
 		}
@@ -676,8 +715,10 @@ test("embed: a vector with a NaN or infinite component makes the answer invalid"
 	try {
 		writeConfig({ mode: "on", url: s.url, timeoutMs: 2000 });
 		expect(await embedQueries(["car"])).toBeUndefined();
-		expect(embeddingStatus()).toMatchObject({ state: "invalid" });
-		expect(embeddingStatus().error).toContain("NaN");
+		const st = embeddingStatus();
+		expect(st.state).toBe("invalid");
+		expect(st.error).toContain("NaN");
+		expect(st.retryAt! - Date.now()).toBeGreaterThan(UNREACHABLE_BACKOFF_MS - 1000);
 	} finally {
 		s.stop();
 	}
